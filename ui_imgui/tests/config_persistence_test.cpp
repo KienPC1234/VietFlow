@@ -73,10 +73,15 @@ int main(int argc, char** argv) {
         vietflow::Config updated;
         updated.enabled = false;
         updated.method = 2;
+        updated.compact_mode = false;
+        updated.ui_theme = 2;
+        updated.suppress_ime_conflict_warning = true;
         if (!check(updated.Save(primary.string()), "second valid save")) return 2;
 
         vietflow::Config previous;
         if (!check(previous.Load(backup.string()), "load last valid backup") ||
+            !check(previous.compact_mode && previous.ui_theme == 0 && !previous.suppress_ime_conflict_warning,
+                   "backup preserves v0.1.6 UI defaults") ||
             !check(previous.macros["recovery-marker"] == "preserve-me", "backup data")) return 3;
         const std::string backup_before = bytes(backup);
 
@@ -141,7 +146,9 @@ int main(int argc, char** argv) {
 
         vietflow::Config recovered;
         if (!check(recovered.Load(primary.string()), "load recovered primary") ||
-            !check(!recovered.enabled && recovered.method == 2, "new config contents")) return 8;
+            !check(!recovered.enabled && recovered.method == 2 &&
+                   !recovered.compact_mode && recovered.ui_theme == 2 &&
+                   recovered.suppress_ime_conflict_warning, "new config contents")) return 8;
         // A syntactically valid but semantically invalid primary must not be
         // promoted over a known-good .bak on the next user-initiated Save.
         const auto semantic_path = directory / "semantic-save.json";

@@ -85,6 +85,13 @@ pub struct AppConfig {
     pub start_with_windows: bool,
     #[serde(default)]
     pub notification_sound: bool,
+    #[serde(default = "default_true")]
+    pub compact_mode: bool,
+    /// 0: System (follow Windows), 1: Dark, 2: Light.
+    #[serde(default)]
+    pub ui_theme: u8,
+    #[serde(default)]
+    pub suppress_ime_conflict_warning: bool,
     #[serde(default = "default_timeout")]
     pub typing_timeout_ms: u64,
     #[serde(default = "default_hotkey_mode")]
@@ -215,6 +222,9 @@ impl Default for AppConfig {
             use_tsf: false,
             start_with_windows: false,
             notification_sound: false,
+            compact_mode: true,
+            ui_theme: 0,
+            suppress_ime_conflict_warning: false,
             typing_timeout_ms: default_timeout(),
             hotkey_mode: default_hotkey_mode(),
             hotkey_settings: default_hotkey_settings(),
@@ -470,6 +480,9 @@ impl AppConfig {
     pub fn normalize(&mut self) {
         if self.method > 5 {
             self.method = 0;
+        }
+        if self.ui_theme > 2 {
+            self.ui_theme = 0;
         }
         self.injection_mode = normalize_injection_mode(self.injection_mode);
         for profile in self.app_profiles.values_mut() {

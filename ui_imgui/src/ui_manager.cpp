@@ -1,4 +1,5 @@
 #include "ui_manager.h"
+#include "app_window.h"
 #include "constants.h"
 #include "theme.h"
 #include <imgui.h>
@@ -327,17 +328,27 @@ void UiManager::SaveConfig() {
 }
 
 void UiManager::ResetToDefaults() {
+    const bool keep_compact = config_.compact_mode;
     config_ = Config();
+    config_.compact_mode = keep_compact;
     strncpy_s(foreign_initials_buf_, config_.foreign_initials.c_str(), sizeof(foreign_initials_buf_) - 1);
     strncpy_s(hotkey_settings_buf_, config_.hotkey_settings.c_str(), sizeof(hotkey_settings_buf_) - 1);
+    ApplyUserThemeAndMode(false);
     SaveConfig();
+}
+
+void UiManager::ApplyUserThemeAndMode(bool mode_changed) {
+    ApplyTheme(UiScale(), config_.ui_theme);
+    if (hwnd_) {
+        SyncWindowThemeChrome((HWND)hwnd_, config_.ui_theme);
+        SetWindowCompactMode((HWND)hwnd_, config_.compact_mode, mode_changed);
+    }
 }
 
 static void BeginPageScroll() {
     // Keep the tab bar and the Save button fixed; only the page body scrolls.
-    // Without this, long macro/exclusion lists grow the outer window and push
-    // the header off-screen.
-    ImGui::BeginChild("##PageScroll", ImVec2(0.0f, 0.0f), false);
+    // Use NoBackground so the outer WindowBg remains seamless edge-to-edge without a color cut.
+    ImGui::BeginChild("##PageScroll", ImVec2(0.0f, 0.0f), false, ImGuiWindowFlags_NoBackground);
 }
 
 static void EndPageScroll() {
@@ -420,9 +431,14 @@ void UiManager::Render() {
             !recording_hotkey_ && recording_hotkey_target_ == 0) {
             Config fresh;
             if (fresh.Load(config_path_)) {
+                const bool mode_changed = (fresh.compact_mode != config_.compact_mode);
+                const bool theme_changed = (fresh.ui_theme != config_.ui_theme);
                 config_ = std::move(fresh);
                 SyncTextBuffersFromConfig();
                 last_config_mtime_ = mtime;
+                if (mode_changed || theme_changed) {
+                    ApplyUserThemeAndMode(mode_changed);
+                }
             }
         }
     }
@@ -444,7 +460,6 @@ void UiManager::Render() {
     ImGui::Begin("VietFlowMainWindow", nullptr, window_flags);
     ImGui::PopStyleVar();
 
-    // Top Header: Title + Status + Action buttons
     // Global ESC key to save & dismiss window (when not actively capturing hotkeys or inside modal popups)
     if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
         if (!recording_hotkey_ && recording_hotkey_target_ == 0 && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
@@ -455,12 +470,16 @@ void UiManager::Render() {
         }
     }
 
+    if (config_.compact_mode) {
+        RenderCompact();
+        ImGui::End();
+        return;
+    }
+
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(NF_KEYBOARD " VietFlow " VIETFLOW_VERSION);
     ImGui::SameLine();
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.60f, 0.70f, 1.0f));
-    ImGui::TextUnformatted("- Bộ gõ tiếng Việt");
-    ImGui::PopStyleColor();
+    ImGui::TextDisabled("- Bộ gõ tiếng Việt");
 
     const char* save_btn_label = NF_SAVE " Lưu & Đóng (Esc)";
     float save_btn_w = ImGui::CalcTextSize(save_btn_label).x + ImGui::GetStyle().FramePadding.x * 2.0f + Px(8.0f);
@@ -468,37 +487,54 @@ void UiManager::Render() {
     const char* reset_btn_label = NF_CONVERT " Khôi phục gốc";
     float reset_btn_w = ImGui::CalcTextSize(reset_btn_label).x + ImGui::GetStyle().FramePadding.x * 2.0f + Px(8.0f);
 
+    const char* compact_btn_label = "<< Thu gọn";
+    float compact_btn_w = ImGui::CalcTextSize(compact_btn_label).x + ImGui::GetStyle().FramePadding.x * 2.0f + Px(8.0f);
+
     float spacing = Px(8.0f);
-    float total_btns_w = save_btn_w + spacing + reset_btn_w;
+    float total_btns_w = compact_btn_w + spacing + reset_btn_w + spacing + save_btn_w;
     float start_x = ImGui::GetWindowWidth() - total_btns_w - ImGui::GetStyle().WindowPadding.x;
 
     if (saved_toast_timer_ > 0.0f) {
-        const char* saved_label = NF_CHECK " Đã lưu cài đặt";
+        const char* saved_label = NF_CHECK " Đã lưu";
         float saved_w = ImGui::CalcTextSize(saved_label).x + Px(12.0f);
-        ImGui::SameLine(start_x - saved_w - Px(12.0f));
-        ImGui::TextColored(ImVec4(0.30f, 0.85f, 0.45f, 1.00f), "%s", saved_label);
+        ImGui::SameLine(start_x - saved_w - Px(8.0f));
+        const ImVec4 ok_col = IsDarkTheme() ? ImVec4(0.32f, 0.86f, 0.48f, 1.0f) : ImVec4(0.08f, 0.52f, 0.22f, 1.0f);
+        ImGui::TextColored(ok_col, "%s", saved_label);
         ImGui::SameLine(start_x);
     } else {
         ImGui::SameLine(start_x);
     }
 
-    // Reset button on the LEFT of Save & Apply
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.20f, 0.25f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.32f, 0.40f, 1.0f));
-    if (ImGui::Button(reset_btn_label, ImVec2(reset_btn_w, Px(28.0f)))) {
+    if (ImGui::Button(compact_btn_label, ImVec2(compact_btn_w, Px(30.0f)))) {
+        config_.compact_mode = true;
+        ApplyUserThemeAndMode(true);
+        SaveConfig();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Chuyển về giao diện tối giản (như UniKey / EVKey).");
+    }
+
+    ImGui::SameLine(0.0f, spacing);
+
+    if (ImGui::Button(reset_btn_label, ImVec2(reset_btn_w, Px(30.0f)))) {
         ResetToDefaults();
     }
-    ImGui::PopStyleColor(2);
 
     ImGui::SameLine(0.0f, spacing);
 
     // Save & Apply button: saves configuration and dismisses UI window automatically
-    if (ImGui::Button(save_btn_label, ImVec2(save_btn_w, Px(28.0f)))) {
+    const bool dark = IsDarkTheme();
+    ImGui::PushStyleColor(ImGuiCol_Button, dark ? ImVec4(0.20f, 0.45f, 0.76f, 1.0f) : ImVec4(0.02f, 0.40f, 0.77f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, dark ? ImVec4(0.26f, 0.52f, 0.86f, 1.0f) : ImVec4(0.05f, 0.47f, 0.86f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, dark ? ImVec4(0.16f, 0.36f, 0.64f, 1.0f) : ImVec4(0.01f, 0.33f, 0.65f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.99f, 1.00f, 1.0f));
+    if (ImGui::Button(save_btn_label, ImVec2(save_btn_w, Px(30.0f)))) {
         SaveConfig();
         if (hwnd_) {
             PostMessageW((HWND)hwnd_, WM_CLOSE, 0, 0);
         }
     }
+    ImGui::PopStyleColor(4);
 
     ImGui::Spacing();
 
@@ -519,7 +555,7 @@ void UiManager::Render() {
             ImGui::EndTabItem();
         }
 
-        if (ImGui::BeginTabItem(NF_GAMEPAD "  Ứng dụng")) {
+        if (ImGui::BeginTabItem(NF_GAMEPAD " Ứng dụng")) {
             BeginPageScroll();
             PageApps();
             EndPageScroll();
@@ -575,6 +611,259 @@ static std::string FormatHotkeyLabel(const std::string& mode) {
     return result;
 }
 
+void UiManager::RenderCompact() {
+    const bool tsf_active = TsfActive();
+    const bool dark = IsDarkTheme();
+
+    // Reserve exact space at the bottom for EndChild spacing + Separator + Spacing + Action Buttons
+    const float footer_btn_h = Px(32.0f);
+    const float footer_reserve_h = footer_btn_h + ImGui::GetStyle().ItemSpacing.y * 3.0f + Px(6.0f);
+
+    ImGui::BeginChild("##CompactBody", ImVec2(0.0f, -footer_reserve_h), false, ImGuiWindowFlags_NoBackground);
+
+    // Top row: Brand + Theme switch + Expand button
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(NF_KEYBOARD " VietFlow " VIETFLOW_VERSION);
+
+    const char* expand_label = NF_COG " Mở rộng >>";
+    const float expand_w = ImGui::CalcTextSize(expand_label).x + ImGui::GetStyle().FramePadding.x * 2.0f + Px(8.0f);
+
+    static const char* s_theme_short[] = { "Giao diện: Tự động", "Giao diện: Tối", "Giao diện: Sáng" };
+    const char* theme_label = s_theme_short[std::clamp(config_.ui_theme, 0, 2)];
+    const float theme_w = ImGui::CalcTextSize(theme_label).x + ImGui::GetStyle().FramePadding.x * 2.0f + Px(8.0f);
+
+    const float spacing = Px(8.0f);
+    const float right_x = ImGui::GetWindowContentRegionMax().x - (theme_w + spacing + expand_w);
+    ImGui::SameLine((std::max)(ImGui::GetCursorPosX() + Px(8.0f), right_x));
+    if (ImGui::Button(theme_label, ImVec2(theme_w, Px(30.0f)))) {
+        config_.ui_theme = (config_.ui_theme + 1) % 3;
+        ApplyUserThemeAndMode(false);
+        SaveConfig();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Bấm để chuyển giao diện: Theo Windows / Tối dịu mắt / Sáng rõ nét.");
+    }
+
+    ImGui::SameLine(0.0f, spacing);
+    ImGui::PushStyleColor(ImGuiCol_Button, dark ? ImVec4(0.18f, 0.36f, 0.60f, 1.0f) : ImVec4(0.82f, 0.90f, 0.99f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, dark ? ImVec4(0.23f, 0.44f, 0.72f, 1.0f) : ImVec4(0.74f, 0.85f, 0.98f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, dark ? ImVec4(0.15f, 0.30f, 0.52f, 1.0f) : ImVec4(0.66f, 0.80f, 0.96f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Border, dark ? ImVec4(0.35f, 0.58f, 0.88f, 1.0f) : ImVec4(0.45f, 0.68f, 0.92f, 1.0f));
+    if (ImGui::Button(expand_label, ImVec2(expand_w, Px(30.0f)))) {
+        config_.compact_mode = false;
+        ApplyUserThemeAndMode(true);
+        SaveConfig();
+    }
+    ImGui::PopStyleColor(4);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Mở bảng điều khiển đầy đủ 6 tab: Gõ tắt, Loại trừ ứng dụng, TSF, Biểu tượng...");
+    }
+
+    ImGui::Spacing();
+
+    // Prominent Mode Toggle Banner
+    if (tsf_active) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.99f, 0.99f, 1.00f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.44f, 0.76f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18f, 0.51f, 0.85f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.11f, 0.37f, 0.66f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.38f, 0.68f, 0.98f, 1.0f));
+        ImGui::Button("[ VIE ]  Bộ gõ TSF đang hoạt động  (Win + Space để chuyển)", ImVec2(-FLT_MIN, Px(40.0f)));
+        ImGui::PopStyleColor(5);
+    } else if (config_.enabled) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.99f, 1.00f, 0.99f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Button, dark ? ImVec4(0.13f, 0.52f, 0.27f, 1.0f) : ImVec4(0.11f, 0.55f, 0.26f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, dark ? ImVec4(0.17f, 0.61f, 0.32f, 1.0f) : ImVec4(0.14f, 0.63f, 0.31f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, dark ? ImVec4(0.10f, 0.44f, 0.22f, 1.0f) : ImVec4(0.09f, 0.46f, 0.21f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Border, dark ? ImVec4(0.28f, 0.76f, 0.44f, 1.0f) : ImVec4(0.08f, 0.44f, 0.20f, 1.0f));
+        if (ImGui::Button("[ V ]  ĐANG BẬT TIẾNG VIỆT  (Bấm để chuyển Tiếng Anh)", ImVec2(-FLT_MIN, Px(40.0f)))) {
+            config_.enabled = false;
+            SaveConfig();
+            if (config_.notification_sound) vf_play_notification_sound();
+        }
+        ImGui::PopStyleColor(5);
+    } else {
+        ImGui::PushStyleColor(ImGuiCol_Text, dark ? ImVec4(0.96f, 0.97f, 0.99f, 1.0f) : ImVec4(0.12f, 0.16f, 0.22f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Button, dark ? ImVec4(0.22f, 0.27f, 0.35f, 1.0f) : ImVec4(0.87f, 0.90f, 0.94f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, dark ? ImVec4(0.28f, 0.34f, 0.44f, 1.0f) : ImVec4(0.80f, 0.85f, 0.91f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, dark ? ImVec4(0.18f, 0.22f, 0.29f, 1.0f) : ImVec4(0.74f, 0.80f, 0.88f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Border, dark ? ImVec4(0.45f, 0.53f, 0.66f, 1.0f) : ImVec4(0.62f, 0.69f, 0.78f, 1.0f));
+        if (ImGui::Button("[ E ]  ĐANG TẮT TIẾNG VIỆT  (Bấm để bật Tiếng Việt)", ImVec2(-FLT_MIN, Px(40.0f)))) {
+            config_.enabled = true;
+            SaveConfig();
+            if (config_.notification_sound) vf_play_notification_sound();
+        }
+        ImGui::PopStyleColor(5);
+    }
+
+    ImGui::Spacing();
+
+    // Card 1: Core Controls (Charset, Input Method, Switch Key)
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, Px(6.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(Px(14.0f), Px(10.0f)));
+    if (ImGui::BeginChild("##CompactControlsCard", ImVec2(0.0f, Px(134.0f)), true,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+        if (ImGui::BeginTable("CompactMainTable", 2, ImGuiTableFlags_None)) {
+            ImGui::TableSetupColumn("Lbl", ImGuiTableColumnFlags_WidthFixed, Px(115.0f));
+            ImGui::TableSetupColumn("Val", ImGuiTableColumnFlags_WidthStretch);
+
+            ImGui::TableNextRow(ImGuiTableRowFlags_None, Px(35.0f));
+            ImGui::TableSetColumnIndex(0);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Bảng mã:");
+            ImGui::TableSetColumnIndex(1);
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            const char* charsets[] = {
+                "Unicode dựng sẵn", "Unicode tổ hợp", "TCVN3 (ABC)", "VNI Windows"
+            };
+            if (ImGui::Combo("##CompactCharset", &config_.charset, charsets, IM_ARRAYSIZE(charsets))) {
+                SaveConfig();
+            }
+
+            ImGui::TableNextRow(ImGuiTableRowFlags_None, Px(35.0f));
+            ImGui::TableSetColumnIndex(0);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Kiểu gõ:");
+            ImGui::TableSetColumnIndex(1);
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            const char* methods[] = {
+                "Telex", "VNI", "VIQR", "Telex cơ bản", "Telex cơ bản 2", "Telex + VNI"
+            };
+            if (ImGui::Combo("##CompactMethod", &config_.method, methods, IM_ARRAYSIZE(methods))) {
+                SaveConfig();
+            }
+
+            ImGui::TableNextRow(ImGuiTableRowFlags_None, Px(34.0f));
+            ImGui::TableSetColumnIndex(0);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Phím chuyển:");
+            ImGui::TableSetColumnIndex(1);
+            ImGui::BeginDisabled(tsf_active);
+            const bool is_ctrl_shift = (config_.hotkey_mode == "CtrlShift");
+            const bool is_alt_z = (config_.hotkey_mode == "AltZ");
+            if (ImGui::RadioButton("CTRL + SHIFT", is_ctrl_shift)) {
+                config_.hotkey_mode = "CtrlShift";
+                SaveConfig();
+            }
+            ImGui::SameLine(0.0f, Px(22.0f));
+            if (ImGui::RadioButton("ALT + Z", is_alt_z)) {
+                config_.hotkey_mode = "AltZ";
+                SaveConfig();
+            }
+            if (!is_ctrl_shift && !is_alt_z) {
+                ImGui::SameLine(0.0f, Px(12.0f));
+                HotkeyBadge(FormatHotkeyLabel(config_.hotkey_mode).c_str());
+            }
+            ImGui::EndDisabled();
+
+            ImGui::EndTable();
+        }
+    }
+    ImGui::EndChild();
+
+    ImGui::Spacing();
+
+    // Card 2: VietFlow Signature Smart Features & Essential Options
+    const float smart_card_h = (std::max)(Px(168.0f), ImGui::GetContentRegionAvail().y);
+    if (ImGui::BeginChild("##CompactSmartCard", ImVec2(0.0f, smart_card_h), true,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+        ImGui::TextDisabled("Tính năng thông minh & Hệ thống");
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        if (ImGui::BeginTable("CompactCheckboxes", 2, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextRow(ImGuiTableRowFlags_None, Px(34.0f));
+            ImGui::TableSetColumnIndex(0);
+            if (CheckboxHelp("Tự chuyển E/V khi gõ", &config_.auto_switch_by_typing,
+                             "Tự nhận diện từ tiếng Anh / tiếng Việt đang gõ để chuyển ngôn ngữ tức thì.")) {
+                SaveConfig();
+            }
+            ImGui::TableSetColumnIndex(1);
+            if (CheckboxHelp("Tự chuyển E khi chơi game", &config_.auto_detect_game_mode,
+                             "Tự động chuyển sang [E] khi phát hiện game hoặc thao tác điều khiển WASD.")) {
+                SaveConfig();
+            }
+
+            ImGui::TableNextRow(ImGuiTableRowFlags_None, Px(34.0f));
+            ImGui::TableSetColumnIndex(0);
+            if (CheckboxHelp("Tự khôi phục tiếng Anh", &config_.auto_restore,
+                             "Khôi phục nguyên bản phím bấm khi phát hiện từ tiếng Anh hoặc sai chính tả.")) {
+                SaveConfig();
+            }
+            ImGui::TableSetColumnIndex(1);
+            if (CheckboxHelp("Kiểm tra chính tả", &config_.spell_check,
+                             "Ngăn bỏ dấu sai âm vị tiếng Việt.")) {
+                SaveConfig();
+            }
+
+            ImGui::TableNextRow(ImGuiTableRowFlags_None, Px(34.0f));
+            ImGui::TableSetColumnIndex(0);
+            if (CheckboxHelp("Khởi động cùng Windows", &config_.start_with_windows,
+                             "Tự động chạy VietFlow khi đăng nhập máy.")) {
+                SaveConfig();
+            }
+            ImGui::TableSetColumnIndex(1);
+            if (CheckboxHelp("Bật gõ tắt (Macro)", &config_.enable_macro,
+                             "Bật bảng gõ tắt (chỉnh danh sách trong nút Mở rộng >>).")) {
+                SaveConfig();
+            }
+            ImGui::EndTable();
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+
+    ImGui::EndChild(); // ##CompactBody
+
+    // Pinned Bottom Action Bar (always visible inside viewport)
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    if (ImGui::Button("Mặc định", ImVec2(Px(100.0f), footer_btn_h))) {
+        ResetToDefaults();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Khôi phục cấu hình gốc.");
+    }
+
+    if (!is_running_as_admin_) {
+        ImGui::SameLine(0.0f, Px(8.0f));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.41f, 0.08f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.78f, 0.49f, 0.11f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.56f, 0.34f, 0.06f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.88f, 0.60f, 0.20f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+        if (ImGui::Button(NF_BOLT " Chạy Admin", ImVec2(Px(126.0f), footer_btn_h))) {
+            HWND hwndDaemon = FindWindowW(WINDOW_CLASS_DAEMON, WINDOW_TITLE_DAEMON);
+            if (hwndDaemon) {
+                PostMessageW(hwndDaemon, WM_COMMAND, IDM_VF_RESTART_ADMIN, 0);
+                if (hwnd_) {
+                    PostMessageW((HWND)hwnd_, WM_CLOSE, 0, 0);
+                }
+            }
+        }
+        ImGui::PopStyleColor(5);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Khởi động lại với quyền Administrator để gõ trong game và cửa sổ quyền cao.");
+        }
+    }
+
+    const float close_w = Px(148.0f);
+    ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - close_w);
+    ImGui::PushStyleColor(ImGuiCol_Button, dark ? ImVec4(0.16f, 0.46f, 0.80f, 1.0f) : ImVec4(0.02f, 0.40f, 0.77f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, dark ? ImVec4(0.22f, 0.53f, 0.88f, 1.0f) : ImVec4(0.05f, 0.47f, 0.86f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, dark ? ImVec4(0.13f, 0.38f, 0.68f, 1.0f) : ImVec4(0.01f, 0.33f, 0.65f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Border, dark ? ImVec4(0.36f, 0.66f, 0.98f, 1.0f) : ImVec4(0.02f, 0.34f, 0.68f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.99f, 0.99f, 1.00f, 1.0f));
+    if (ImGui::Button("Lưu & Đóng (Esc)", ImVec2(close_w, footer_btn_h))) {
+        SaveConfig();
+        if (hwnd_) {
+            PostMessageW((HWND)hwnd_, WM_CLOSE, 0, 0);
+        }
+    }
+    ImGui::PopStyleColor(5);
+}
+
 void UiManager::PageOverview() {
     SectionHeader("Điều khiển");
 
@@ -585,40 +874,45 @@ void UiManager::PageOverview() {
                   : "Áp dụng cho app không bị loại trừ. App đang focus có thể tạm tắt V/E theo danh sách Loại trừ.");
     ImGui::SameLine(0.0f, Px(16.0f));
 
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.99f, 0.99f, 1.00f, 1.0f));
     if (tsf_active) {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.45f, 0.75f, 1.0f));
-        ImGui::Button("[TSF] TSF IME đang bật (Windows quản lý)", ImVec2(0.0f, Px(28.0f)));
-        ImGui::PopStyleColor();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.45f, 0.75f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.52f, 0.84f, 1.0f));
+        ImGui::Button("[VIE] TSF IME đang bật (Windows quản lý)", ImVec2(0.0f, Px(30.0f)));
+        ImGui::PopStyleColor(2);
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("VietFlow TSF IME chuẩn Windows đang hoạt động.\nChuyển đổi bộ gõ qua phím Windows (Win + Space hoặc Alt + Shift).");
         }
     } else {
         const char* status_text = config_.enabled ? "[V] Đang bật tiếng Việt" : "[E] Đang tắt tiếng Việt";
-        ImVec4 status_col = config_.enabled ? ImVec4(0.18f, 0.55f, 0.28f, 1.0f) : ImVec4(0.35f, 0.38f, 0.45f, 1.0f);
+        ImVec4 status_col = config_.enabled ? ImVec4(0.16f, 0.56f, 0.28f, 1.0f) : ImVec4(0.36f, 0.40f, 0.48f, 1.0f);
+        ImVec4 status_hov = config_.enabled ? ImVec4(0.20f, 0.64f, 0.33f, 1.0f) : ImVec4(0.43f, 0.48f, 0.57f, 1.0f);
         ImGui::PushStyleColor(ImGuiCol_Button, status_col);
-        if (ImGui::Button(status_text, ImVec2(0.0f, Px(28.0f)))) {
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, status_hov);
+        if (ImGui::Button(status_text, ImVec2(0.0f, Px(30.0f)))) {
             config_.enabled = !config_.enabled;
             SaveConfig();
             if (config_.notification_sound) {
                 vf_play_notification_sound();
             }
         }
-        ImGui::PopStyleColor();
+        ImGui::PopStyleColor(2);
     }
 
     // Administrator elevation status badge and 1-click relaunch button
     ImGui::SameLine(0.0f, Px(16.0f));
     if (is_running_as_admin_) {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.42f, 0.25f, 1.0f));
-        ImGui::Button("[Quyền Administrator]", ImVec2(0.0f, Px(28.0f)));
-        ImGui::PopStyleColor();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.46f, 0.27f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18f, 0.52f, 0.31f, 1.0f));
+        ImGui::Button("[Quyền Administrator]", ImVec2(0.0f, Px(30.0f)));
+        ImGui::PopStyleColor(2);
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Đang chạy với quyền Admin; gõ được trong cửa sổ admin và game.");
         }
     } else {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.50f, 0.32f, 0.10f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.68f, 0.42f, 0.12f, 1.0f));
-        if (ImGui::Button(NF_BOLT " Chạy quyền Administrator", ImVec2(0.0f, Px(28.0f)))) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.62f, 0.39f, 0.10f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.74f, 0.47f, 0.13f, 1.0f));
+        if (ImGui::Button(NF_BOLT " Chạy quyền Administrator", ImVec2(0.0f, Px(30.0f)))) {
             HWND hwndDaemon = FindWindowW(WINDOW_CLASS_DAEMON, WINDOW_TITLE_DAEMON);
             if (hwndDaemon) {
                 PostMessageW(hwndDaemon, WM_COMMAND, IDM_VF_RESTART_ADMIN, 0);
@@ -632,6 +926,7 @@ void UiManager::PageOverview() {
             ImGui::SetTooltip("Chạy lại với quyền Admin để gõ trong app admin và game.");
         }
     }
+    ImGui::PopStyleColor();
 
     ImGui::Spacing();
 
@@ -729,19 +1024,21 @@ void UiManager::PageOverview() {
         for (int i = 0; i < IM_ARRAYSIZE(presets); ++i) {
             bool is_active = (config_.hotkey_mode == presets[i].mode || FormatHotkeyLabel(config_.hotkey_mode) == presets[i].label);
             if (is_active) {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.45f, 0.75f, 1.00f));
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.45f, 0.76f, 1.00f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.52f, 0.84f, 1.00f));
                 ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.40f, 0.75f, 1.00f, 1.00f));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.99f, 0.99f, 1.00f, 1.00f));
             }
 
             float btn_w = ImGui::CalcTextSize(presets[i].label).x + ImGui::GetStyle().FramePadding.x * 2.0f + Px(16.0f);
-            if (ImGui::Button(presets[i].label, ImVec2(btn_w, Px(26.0f)))) {
+            if (ImGui::Button(presets[i].label, ImVec2(btn_w, Px(30.0f)))) {
                 config_.hotkey_mode = presets[i].mode;
                 recording_hotkey_ = false;
                 SaveConfig();
             }
 
             if (is_active) {
-                ImGui::PopStyleColor(2);
+                ImGui::PopStyleColor(4);
             }
 
             if (i < IM_ARRAYSIZE(presets) - 1) {
@@ -823,14 +1120,14 @@ void UiManager::PageOverview() {
             float btn_w = ImGui::CalcTextSize(record_btn_label.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f + Px(20.0f);
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.70f, 0.20f, 0.20f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.80f, 0.25f, 0.25f, 1.0f));
-            if (ImGui::Button(record_btn_label.c_str(), ImVec2(btn_w, Px(26.0f)))) {
+            if (ImGui::Button(record_btn_label.c_str(), ImVec2(btn_w, Px(30.0f)))) {
                 recording_hotkey_ = false;
             }
             ImGui::PopStyleColor(2);
         } else {
-            const char* start_record_label = NF_COG "  Ghi tổ hợp phím trực tiếp";
+            const char* start_record_label = NF_COG " Ghi tổ hợp phím trực tiếp";
             float btn_w = ImGui::CalcTextSize(start_record_label).x + ImGui::GetStyle().FramePadding.x * 2.0f + Px(20.0f);
-            if (ImGui::Button(start_record_label, ImVec2(btn_w, Px(26.0f)))) {
+            if (ImGui::Button(start_record_label, ImVec2(btn_w, Px(30.0f)))) {
                 recording_hotkey_ = true;
             }
         }
@@ -903,6 +1200,27 @@ void UiManager::PageOverview() {
             SaveConfig();
         }
 
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        bool warn_ime_conflict = !config_.suppress_ime_conflict_warning;
+        if (CheckboxHelp("Cảnh báo khi chạy kèm bộ gõ khác", &warn_ime_conflict,
+                         "Hiện thông báo khi khởi động nếu phát hiện UniKey / EVKey đang chạy song song.")) {
+            config_.suppress_ime_conflict_warning = !warn_ime_conflict;
+            SaveConfig();
+        }
+        ImGui::TableSetColumnIndex(1);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Giao diện:");
+        ImGui::SameLine(0.0f, Px(8.0f));
+        ImGui::SetNextItemWidth(Px(190.0f));
+        const char* themes[] = {
+            "Theo Windows", "Tối dịu mắt", "Sáng rõ nét"
+        };
+        if (ImGui::Combo("##UiThemeCombo", &config_.ui_theme, themes, IM_ARRAYSIZE(themes))) {
+            ApplyUserThemeAndMode(false);
+            SaveConfig();
+        }
+
         ImGui::EndTable();
     }
 
@@ -922,7 +1240,7 @@ void UiManager::PageOverview() {
         }
         ImGui::SameLine(0.0f, Px(8.0f));
         if (ImGui::Button(recording_hotkey_target_ == 1 ? NF_BOLT " Đang nghe..." : NF_COG " Ghi",
-                          ImVec2(Px(110.0f), Px(26.0f)))) {
+                          ImVec2(Px(110.0f), Px(30.0f)))) {
             recording_hotkey_target_ = (recording_hotkey_target_ == 1) ? 0 : 1;
         }
         ImGui::EndTable();
@@ -1091,7 +1409,7 @@ void UiManager::PageTyping() {
                 size_t default_count = english_defaults_.size() - config_.english_keywords_removed.size();
                 size_t total_count = custom_count + default_count;
                 std::string dict_btn_label = std::string(NF_COG " Quản lý (") + std::to_string(total_count) + " từ)...";
-                if (ImGui::Button(dict_btn_label.c_str(), ImVec2(-FLT_MIN, Px(26.0f)))) {
+                if (ImGui::Button(dict_btn_label.c_str(), ImVec2(-FLT_MIN, Px(30.0f)))) {
                     open_english_dict_popup = true;
                 }
 
@@ -1109,15 +1427,17 @@ void UiManager::PageTyping() {
             ImGui::SameLine(0.0f, Px(8.0f));
             if (tsf_present_) {
                 if (tsf_registered_) {
-                    ImGui::TextColored(ImVec4(0.35f, 0.75f, 1.0f, 1.0f), "[Đang hoạt động]");
+                    const ImVec4 active_col = IsDarkTheme() ? ImVec4(0.38f, 0.76f, 1.0f, 1.0f) : ImVec4(0.02f, 0.42f, 0.78f, 1.0f);
+                    ImGui::TextColored(active_col, "[Đang hoạt động]");
                 } else {
-                    ImGui::TextColored(ImVec4(0.85f, 0.60f, 0.20f, 1.0f), "[Chưa đăng ký]");
+                    const ImVec4 warn_col = IsDarkTheme() ? ImVec4(0.90f, 0.65f, 0.22f, 1.0f) : ImVec4(0.72f, 0.42f, 0.04f, 1.0f);
+                    ImGui::TextColored(warn_col, "[Chưa đăng ký]");
                 }
 
                 ImGui::Spacing();
                 const bool tsf_registered = tsf_registered_;
                 const char* reg_btn_text = tsf_registered ? "Hủy đăng ký TSF" : "Đăng ký TSF";
-                if (ImGui::Button(reg_btn_text, ImVec2(Px(140.0f), Px(26.0f)))) {
+                if (ImGui::Button(reg_btn_text, ImVec2(Px(140.0f), Px(30.0f)))) {
                     if (tsf_registered) {
                         if (vf_unregister_tsf()) {
                             tsf_registered_ = false;
@@ -1131,7 +1451,7 @@ void UiManager::PageTyping() {
                     }
                 }
                 ImGui::SameLine(0.0f, Px(8.0f));
-                if (ImGui::Button("Cài lại TSF", ImVec2(Px(110.0f), Px(26.0f)))) {
+                if (ImGui::Button("Cài lại TSF", ImVec2(Px(110.0f), Px(30.0f)))) {
                     if (vf_reinstall_tsf()) {
                         tsf_registered_ = true;
                         config_.use_tsf = true;
@@ -1232,9 +1552,11 @@ void UiManager::PageTyping() {
 
                 ImGui::TableSetColumnIndex(1);
                 if (item.is_custom) {
-                    ImGui::TextColored(ImVec4(0.35f, 0.75f, 1.0f, 1.0f), "[Tự thêm]");
+                    const ImVec4 cust_col = IsDarkTheme() ? ImVec4(0.38f, 0.76f, 1.0f, 1.0f) : ImVec4(0.02f, 0.42f, 0.78f, 1.0f);
+                    ImGui::TextColored(cust_col, "[Tự thêm]");
                 } else if (item.is_disabled) {
-                    ImGui::TextColored(ImVec4(0.7f, 0.4f, 0.4f, 1.0f), "[Đã tắt]");
+                    const ImVec4 dis_col = IsDarkTheme() ? ImVec4(0.85f, 0.45f, 0.45f, 1.0f) : ImVec4(0.70f, 0.20f, 0.20f, 1.0f);
+                    ImGui::TextColored(dis_col, "[Đã tắt]");
                 } else {
                     ImGui::TextDisabled("[Mặc định]");
                 }
@@ -1276,7 +1598,7 @@ void UiManager::PageTyping() {
         ImGui::SetNextItemWidth(-Px(100.0f));
         ImGui::InputTextWithHint("##EngNew", "Thêm từ (cách nhau bởi khoảng trắng hoặc phẩy)...", new_english_kw_, sizeof(new_english_kw_));
         ImGui::SameLine();
-        if (ImGui::Button(NF_PLUS "  Thêm", ImVec2(Px(90.0f), Px(26.0f)))) {
+        if (ImGui::Button(NF_PLUS " Thêm", ImVec2(Px(90.0f), Px(30.0f)))) {
             std::string input(new_english_kw_);
             std::vector<std::string> tokens;
             size_t pos = 0;
@@ -1352,19 +1674,19 @@ void UiManager::PageTyping() {
 
         ImGui::Spacing();
 
-        if (ImGui::Button("Khôi phục mặc định", ImVec2(Px(150.0f), Px(26.0f)))) {
+        if (ImGui::Button("Khôi phục mặc định", ImVec2(Px(150.0f), Px(30.0f)))) {
             config_.english_keywords_removed.clear();
             english_keyword_warning_.clear();
             SaveConfig();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Xóa từ tự thêm", ImVec2(Px(140.0f), Px(26.0f)))) {
+        if (ImGui::Button("Xóa từ tự thêm", ImVec2(Px(140.0f), Px(30.0f)))) {
             config_.english_keywords.clear();
             english_keyword_warning_.clear();
             SaveConfig();
         }
         ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - Px(80.0f));
-        if (ImGui::Button("Đóng", ImVec2(Px(80.0f), Px(26.0f)))) {
+        if (ImGui::Button("Đóng", ImVec2(Px(80.0f), Px(30.0f)))) {
             english_keyword_warning_.clear();
             ImGui::CloseCurrentPopup();
         }
@@ -1452,7 +1774,7 @@ void UiManager::PageMacros() {
     }
     ImGui::EndDisabled();
 
-    if (ImGui::Button(NF_FOLDER "  Nhập từ file...", ImVec2(0.0f, Px(26.0f)))) {
+    if (ImGui::Button(NF_FOLDER " Nhập từ file...", ImVec2(0.0f, Px(30.0f)))) {
         std::string path = PickMacroFile(false);
         if (!path.empty()) {
             size_t count = ImportMacros(path, config_.macros);
@@ -1467,7 +1789,7 @@ void UiManager::PageMacros() {
         }
     }
     ImGui::SameLine();
-    if (ImGui::Button(NF_SAVE "  Xuất ra file...", ImVec2(0.0f, Px(26.0f)))) {
+    if (ImGui::Button(NF_SAVE " Xuất ra file...", ImVec2(0.0f, Px(30.0f)))) {
         std::string path = PickMacroFile(true);
         if (!path.empty()) {
             size_t count = ExportMacros(path, config_.macros);
@@ -1503,7 +1825,7 @@ void UiManager::PageMacros() {
     bool enter_pressed = ImGui::InputTextWithHint("##MacroVal", "Cụm từ đầy đủ (Enter để lưu)...", new_macro_val_, sizeof(new_macro_val_), ImGuiInputTextFlags_EnterReturnsTrue);
 
     ImGui::SameLine(0.0f, Px(8.0f));
-    bool btn_clicked = ImGui::Button(NF_SAVE "  Lưu", ImVec2(btn_width, Px(26.0f)));
+    bool btn_clicked = ImGui::Button(NF_SAVE " Lưu", ImVec2(btn_width, Px(30.0f)));
     if (enter_pressed || btn_clicked) {
         if (strlen(new_macro_key_) > 0 && strlen(new_macro_val_) > 0) {
             std::string key = new_macro_key_;
@@ -1516,9 +1838,7 @@ void UiManager::PageMacros() {
         }
     }
 
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.60f, 0.70f, 1.00f));
-    ImGui::TextUnformatted("Biến: @date, @time, @datetime, @clipboard, @tab, @newline");
-    ImGui::PopStyleColor();
+    ImGui::TextDisabled("Biến: @date, @time, @datetime, @clipboard, @tab, @newline");
     ImGui::SameLine();
     HelpMarker("Các biến này được thay bằng giá trị tương ứng khi gõ tắt.");
 
@@ -1539,13 +1859,13 @@ void UiManager::PageMacros() {
     if (ImGui::BeginPopupModal("Xác nhận xóa toàn bộ gõ tắt", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextUnformatted("Bạn có chắc chắn muốn xóa toàn bộ danh sách từ gõ tắt không?");
         ImGui::Spacing();
-        if (ImGui::Button("Xác nhận xóa", ImVec2(Px(110.0f), Px(26.0f)))) {
+        if (ImGui::Button("Xác nhận xóa", ImVec2(Px(110.0f), Px(30.0f)))) {
             config_.macros.clear();
             SaveConfig();
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Hủy bỏ", ImVec2(Px(80.0f), Px(26.0f)))) {
+        if (ImGui::Button("Hủy bỏ", ImVec2(Px(80.0f), Px(30.0f)))) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -1581,7 +1901,7 @@ void UiManager::PageMacros() {
 
             ImGui::TableSetColumnIndex(2);
             ImGui::PushID(k.c_str());
-            if (ImGui::SmallButton(NF_TRASH "  Xóa")) {
+            if (ImGui::SmallButton(NF_TRASH " Xóa")) {
                 remove_key = k;
             }
             ImGui::PopID();
@@ -1633,7 +1953,7 @@ void UiManager::PageApps() {
             ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - add_btn_w - Px(6.0f));
             bool excl_enter = ImGui::InputTextWithHint("##NewExclApp", "Nhập tên .exe (vd: cs2.exe)...", new_excluded_app_, sizeof(new_excluded_app_), ImGuiInputTextFlags_EnterReturnsTrue);
             ImGui::SameLine(0.0f, Px(6.0f));
-            if (ImGui::Button(NF_PLUS " Thêm", ImVec2(add_btn_w, Px(24.0f))) || excl_enter) {
+            if (ImGui::Button(NF_PLUS " Thêm", ImVec2(add_btn_w, Px(30.0f))) || excl_enter) {
                 if (strlen(new_excluded_app_) > 0) {
                     AddExcludedApp(new_excluded_app_);
                     new_excluded_app_[0] = '\0';
@@ -1642,7 +1962,7 @@ void UiManager::PageApps() {
 
             // Hàng 2: Chọn file / Chọn app đang chạy
             float half_w = (ImGui::GetContentRegionAvail().x - Px(6.0f)) * 0.5f;
-            if (ImGui::Button(NF_FOLDER " Chọn file...", ImVec2(half_w, Px(24.0f)))) {
+            if (ImGui::Button(NF_FOLDER " Chọn file...", ImVec2(half_w, Px(30.0f)))) {
                 OPENFILENAMEW ofn = { sizeof(ofn) };
                 wchar_t szFile[MAX_PATH] = { 0 };
                 ofn.hwndOwner = (HWND)hwnd_;
@@ -1658,7 +1978,7 @@ void UiManager::PageApps() {
                 }
             }
             ImGui::SameLine(0.0f, Px(6.0f));
-            if (ImGui::Button(NF_GAMEPAD " App đang chạy...", ImVec2(half_w, Px(24.0f)))) {
+            if (ImGui::Button(NF_GAMEPAD " App đang chạy...", ImVec2(half_w, Px(30.0f)))) {
                 running_apps_list_ = GetRunningApps();
                 app_search_filter_[0] = '\0';
                 open_running_apps_popup = true;
@@ -1746,8 +2066,6 @@ void UiManager::PageApps() {
                 { "PowerShell", "powershell.exe", nullptr },
             };
 
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.19f, 0.26f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.32f, 0.46f, 1.0f));
             if (ImGui::BeginTable("QuickExclGrid", 3, ImGuiTableFlags_SizingStretchSame)) {
                 for (int i = 0; i < IM_ARRAYSIZE(s_quick_excls); ++i) {
                     if (i % 3 == 0) ImGui::TableNextRow();
@@ -1755,10 +2073,10 @@ void UiManager::PageApps() {
                     bool already = (std::find(config_.excluded_apps.begin(), config_.excluded_apps.end(), s_quick_excls[i].exe) != config_.excluded_apps.end());
                     if (already) {
                         ImGui::BeginDisabled();
-                        ImGui::Button((std::string(NF_CHECK " ") + s_quick_excls[i].label).c_str(), ImVec2(-FLT_MIN, Px(24.0f)));
+                        ImGui::Button((std::string(NF_CHECK " ") + s_quick_excls[i].label).c_str(), ImVec2(-FLT_MIN, Px(30.0f)));
                         ImGui::EndDisabled();
                     } else {
-                        if (ImGui::Button((std::string(NF_PLUS " ") + s_quick_excls[i].label).c_str(), ImVec2(-FLT_MIN, Px(24.0f)))) {
+                        if (ImGui::Button((std::string(NF_PLUS " ") + s_quick_excls[i].label).c_str(), ImVec2(-FLT_MIN, Px(30.0f)))) {
                             config_.excluded_apps.push_back(s_quick_excls[i].exe);
                             if (s_quick_excls[i].alt_exe && std::find(config_.excluded_apps.begin(), config_.excluded_apps.end(), s_quick_excls[i].alt_exe) == config_.excluded_apps.end()) {
                                 config_.excluded_apps.push_back(s_quick_excls[i].alt_exe);
@@ -1769,7 +2087,6 @@ void UiManager::PageApps() {
                 }
                 ImGui::EndTable();
             }
-            ImGui::PopStyleColor(2);
         }
         ImGui::EndChild();
 
@@ -1847,7 +2164,7 @@ void UiManager::PageApps() {
         }
 
         ImGui::Spacing();
-        if (ImGui::Button("Đóng", ImVec2(Px(100.0f), Px(26.0f)))) {
+        if (ImGui::Button("Đóng", ImVec2(Px(100.0f), Px(30.0f)))) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -1862,7 +2179,7 @@ void UiManager::PageApps() {
     ImGui::SetNextItemWidth(Px(200.0f));
     bool profile_enter = ImGui::InputTextWithHint("##NewProfileApp", "vd: code.exe, chrome.exe...", new_profile_app_, sizeof(new_profile_app_), ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine(0.0f, Px(6.0f));
-    if (ImGui::Button(NF_PLUS " Thêm cấu hình", ImVec2(Px(130.0f), Px(26.0f))) || profile_enter) {
+    if (ImGui::Button(NF_PLUS " Thêm cấu hình", ImVec2(Px(130.0f), Px(30.0f))) || profile_enter) {
         std::string app = TrimString(new_profile_app_);
         LowerAsciiInPlace(app);
         if (!app.empty() && config_.app_profiles.find(app) == config_.app_profiles.end()) {
@@ -1971,7 +2288,8 @@ void UiManager::PageTrayIcon() {
     SectionHeader("Biểu tượng khay");
 
     if (tsf_active) {
-        ImGui::TextColored(ImVec4(0.35f, 0.70f, 1.0f, 1.0f), "TSF đang bật: khay dùng biểu tượng TSF.");
+        const ImVec4 info_col = IsDarkTheme() ? ImVec4(0.38f, 0.74f, 1.0f, 1.0f) : ImVec4(0.02f, 0.42f, 0.78f, 1.0f);
+        ImGui::TextColored(info_col, "TSF đang bật: khay dùng biểu tượng TSF.");
         ImGui::Spacing();
     }
 
@@ -2094,7 +2412,7 @@ void UiManager::PageTrayIcon() {
             SaveConfig();
         }
         ImGui::SameLine(0.0f, Px(6.0f));
-        if (ImGui::Button("Chọn...", ImVec2(Px(78.0f), Px(24.0f)))) {
+        if (ImGui::Button("Chọn...", ImVec2(Px(78.0f), Px(30.0f)))) {
             const std::string picked = PickIconFile(path);
             if (!picked.empty()) {
                 path = picked;
@@ -2102,13 +2420,14 @@ void UiManager::PageTrayIcon() {
             }
         }
         ImGui::SameLine(0.0f, Px(6.0f));
-        if (ImGui::Button("Bỏ", ImVec2(Px(48.0f), Px(24.0f)))) {
+        if (ImGui::Button("Bỏ", ImVec2(Px(48.0f), Px(30.0f)))) {
             path.clear();
             SaveConfig();
         }
         if (!path.empty()) {
             ImGui::SameLine();
-            ImGui::TextColored(ImVec4(0.35f, 0.75f, 1.0f, 1.0f), "Đang dùng");
+            const ImVec4 ok_col = IsDarkTheme() ? ImVec4(0.38f, 0.76f, 1.0f, 1.0f) : ImVec4(0.02f, 0.42f, 0.78f, 1.0f);
+            ImGui::TextColored(ok_col, "Đang dùng");
         }
         ImGui::PopID();
     };
@@ -2117,7 +2436,7 @@ void UiManager::PageTrayIcon() {
     ImGui::TextDisabled("Màu tô/viền chỉ áp dụng cho icon chữ V/E, không áp dụng cho icon riêng.");
 
     ImGui::Spacing();
-    if (ImGui::Button(NF_SAVE " Lưu & Áp dụng icon khay", ImVec2(0.0f, Px(28.0f)))) {
+    if (ImGui::Button(NF_SAVE " Lưu & Áp dụng icon khay", ImVec2(0.0f, Px(30.0f)))) {
         config_.tray_icon_e_fill_color = ImVec4ToHex(e_fill_col);
         config_.tray_icon_e_border_color = ImVec4ToHex(e_border_col);
         config_.tray_icon_v_fill_color = ImVec4ToHex(v_fill_col);
@@ -2125,7 +2444,7 @@ void UiManager::PageTrayIcon() {
         SaveConfig();
     }
     ImGui::SameLine(0.0f, Px(10.0f));
-    if (ImGui::Button("Khôi phục mặc định", ImVec2(0.0f, Px(28.0f)))) {
+    if (ImGui::Button("Khôi phục mặc định", ImVec2(0.0f, Px(30.0f)))) {
         config_.custom_icon_v.clear();
         config_.custom_icon_e.clear();
         config_.tray_icon_e_fill = true;
@@ -2163,7 +2482,7 @@ void UiManager::PageAbout() {
     ImGui::Spacing();
     const char* chk_label = NF_CONVERT " Kiểm tra bản cập nhật";
     float chk_w = ImGui::CalcTextSize(chk_label).x + ImGui::GetStyle().FramePadding.x * 2.0f + Px(20.0f);
-    if (ImGui::Button(chk_label, ImVec2(chk_w, Px(28.0f)))) {
+    if (ImGui::Button(chk_label, ImVec2(chk_w, Px(30.0f)))) {
         HWND hwndDaemon = FindWindowW(WINDOW_CLASS_DAEMON, WINDOW_TITLE_DAEMON);
         if (hwndDaemon) {
             PostMessageW(hwndDaemon, WM_COMMAND, IDM_VF_CHECK_UPDATE, 0);
@@ -2175,7 +2494,7 @@ void UiManager::PageAbout() {
     ImGui::SameLine(0.0f, Px(12.0f));
     const char* dir_label = NF_FOLDER " Mở thư mục cấu hình";
     float dir_w = ImGui::CalcTextSize(dir_label).x + ImGui::GetStyle().FramePadding.x * 2.0f + Px(20.0f);
-    if (ImGui::Button(dir_label, ImVec2(dir_w, Px(28.0f)))) {
+    if (ImGui::Button(dir_label, ImVec2(dir_w, Px(30.0f)))) {
         std::string p = Config::GetDefaultConfigPath();
         std::filesystem::path fp(p);
         std::wstring parent_dir = fp.parent_path().wstring();
@@ -2232,7 +2551,7 @@ void UiManager::PageAbout() {
     ImGui::Spacing();
     const char* qr_label = NF_CONVERT " Mở mã QR chuyển khoản (VietQR)";
     float qr_w = ImGui::CalcTextSize(qr_label).x + ImGui::GetStyle().FramePadding.x * 2.0f + Px(20.0f);
-    if (ImGui::Button(qr_label, ImVec2(qr_w, Px(28.0f)))) {
+    if (ImGui::Button(qr_label, ImVec2(qr_w, Px(30.0f)))) {
         ShellExecuteA(NULL, "open", DONATION_VIETQR_URL, NULL, NULL, SW_SHOWNORMAL);
     }
 

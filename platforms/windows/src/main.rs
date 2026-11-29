@@ -33,10 +33,10 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, KillTimer, MessageBoxW,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, ShowWindow,
-    TranslateMessage, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
-    MB_TOPMOST, MSG, SW_RESTORE, SW_SHOWNORMAL, WNDCLASSW, WM_CLOSE, WM_CLIPBOARDUPDATE,
-    WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_QUERYENDSESSION,
-    WM_RBUTTONUP, WM_TIMER,
+    TranslateMessage, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG, SW_RESTORE, SW_SHOWNORMAL, WNDCLASSW, WM_CLOSE,
+    WM_CLIPBOARDUPDATE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
 };
 
 pub mod constants;
@@ -248,20 +248,34 @@ fn show_message(message: &str, flags: u32) {
     }
 }
 
-fn warn_ime_conflicts() {
+fn warn_ime_conflicts(config: &mut AppConfig) {
+    if config.suppress_ime_conflict_warning {
+        return;
+    }
     let conflicts = crate::process::known_ime_conflicts();
     if conflicts.is_empty() {
         return;
     }
-    let message = format!(
-        "Phát hiện bộ gõ tiếng Việt khác đang chạy:\n{}\n\n\
-         Hãy tắt bộ gõ này khi dùng VietFlow để tránh gõ đúp hoặc mất dấu.",
+    let message = to_wide(&format!(
+        "Phát hiện bộ gõ tiếng Việt khác đang chạy cùng lúc:\n{}\n\n\
+         Chạy song song hai bộ gõ có thể gây gõ đúp chữ hoặc mất dấu. Hãy tắt bộ gõ còn lại nếu gặp lỗi.\n\n\
+         Bạn có muốn tắt cảnh báo này ở những lần khởi động sau không?\n\
+         (Chọn Yes để không nhắc lại, No để giữ cảnh báo)",
         conflicts.join(", ")
-    );
-    show_message(
-        &message,
-        MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
-    );
+    ));
+    let title = to_wide("VietFlow - Cảnh báo xung đột bộ gõ");
+    let choice = unsafe {
+        MessageBoxW(
+            null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+        )
+    };
+    if choice == IDYES {
+        config.suppress_ime_conflict_warning = true;
+        config.save();
+    }
 }
 
 /// A second launch should open the settings window of the running daemon.
@@ -423,7 +437,7 @@ fn main() {
                 let mut config = AppConfig::load();
                 config.use_tsf = true;
                 config.save();
-                crate::tsf::sync_tsf_config(&config, config.enabled);
+                crate::tsf::sync_tsf_config(&config, true);
                 println!("Đã đăng ký VietFlow TSF TIP thành công.");
                 std::process::exit(0);
             }
@@ -464,7 +478,7 @@ fn main() {
     // while keeping daemon active for tray management, hotkeys, and fallback hook for non-TSF apps.
     if crate::tsf::is_tsf_mode_active() {
         let config = AppConfig::load();
-        crate::tsf::sync_tsf_config(&config, config.enabled);
+        crate::tsf::sync_tsf_config(&config, true);
     }
 
     unsafe {
@@ -510,8 +524,8 @@ fn main() {
             return;
         }
 
-        let config = AppConfig::load();
-        warn_ime_conflicts();
+        let mut config = AppConfig::load();
+        warn_ime_conflicts(&mut config);
 
         let class_name = to_wide(WINDOW_CLASS_DAEMON);
         let mut wc: WNDCLASSW = zeroed();
@@ -538,7 +552,7 @@ fn main() {
         WM_TASKBAR_CREATED = RegisterWindowMessageW(to_wide("TaskbarCreated\0").as_ptr());
 
         // Synchronize TSF configuration to cross-process shared memory immediately on daemon launch
-        crate::tsf::sync_tsf_config(&config, config.enabled);
+        crate::tsf::sync_tsf_config(&config, true);
 
         let icon_v = create_v_icon(&config);
         let icon_e = create_e_icon(&config);
@@ -548,12 +562,13 @@ fn main() {
         if is_tsf_mode {
             crate::tsf::call_install_layout_or_tip(
                 &format!("0409:{}{}", crate::tsf::CLSID_STR, crate::tsf::PROFILE_STR),
-                false,
-            );
-            crate::tsf::call_install_layout_or_tip(
-                &format!("042a:{}{}", crate::tsf::CLSID_STR, crate::tsf::PROFILE_STR),
                 true,
             );
+            crate::tsf::call_install_layout_or_tip(
+                &format!("042A:{}{}", crate::tsf::CLSID_STR, crate::tsf::PROFILE_STR),
+                false,
+            );
+            crate::tsf::cleanup_redundant_vietnamese_layouts();
         }
         let mut tray = TrayIcon::new(hwnd, icon_v, icon_e, icon_app, icon_tsf, is_tsf_mode);
         tray.update_status(config.enabled);
@@ -716,8 +731,8 @@ unsafe extern "system" fn wnd_proc(
                                 _ => InputMethod::Telex,
                             };
                             state.engine.reset();
-                            let effective = state.effective_enabled();
-                            crate::tsf::sync_tsf_config(&state.config, effective);
+                            let tsf_effective = state.effective_tsf_enabled();
+                            crate::tsf::sync_tsf_config(&state.config, tsf_effective);
                             state.config.save();
                         }
                     }
@@ -741,8 +756,8 @@ unsafe extern "system" fn wnd_proc(
                                 _ => CharsetId::Unicode,
                             };
                             state.engine.reset();
-                            let effective = state.effective_enabled();
-                            crate::tsf::sync_tsf_config(&state.config, effective);
+                            let tsf_effective = state.effective_tsf_enabled();
+                            crate::tsf::sync_tsf_config(&state.config, tsf_effective);
                             state.config.save();
                         }
                     }
@@ -752,8 +767,8 @@ unsafe extern "system" fn wnd_proc(
                         if let Some(state) = lock.as_mut() {
                             state.config.enable_macro = !state.config.enable_macro;
                             state.engine.options.enable_macro = state.config.enable_macro;
-                            let effective = state.effective_enabled();
-                            crate::tsf::sync_tsf_config(&state.config, effective);
+                            let tsf_effective = state.effective_tsf_enabled();
+                            crate::tsf::sync_tsf_config(&state.config, tsf_effective);
                             state.config.save();
                         }
                     }
@@ -763,8 +778,8 @@ unsafe extern "system" fn wnd_proc(
                         if let Some(state) = lock.as_mut() {
                             state.config.spell_check = !state.config.spell_check;
                             state.engine.options.spell_check = state.config.spell_check;
-                            let effective = state.effective_enabled();
-                            crate::tsf::sync_tsf_config(&state.config, effective);
+                            let tsf_effective = state.effective_tsf_enabled();
+                            crate::tsf::sync_tsf_config(&state.config, tsf_effective);
                             state.config.save();
                         }
                     }
@@ -814,12 +829,11 @@ unsafe extern "system" fn wnd_proc(
                                     }
                                 }
                                 if !is_reg {
+                                    reload_runtime_config(hwnd);
                                     show_message(
-                                        "Đã cài đặt và đăng ký VietFlow TSF IME thành công.\n\nChế độ TSF xử lý trực tiếp trong từng ứng dụng. Tiến trình chạy nền sẽ tự đóng.\nBạn có thể mở lại VietFlow bất cứ lúc nào để chỉnh bảng điều khiển.",
+                                        "Đã cài đặt và đăng ký VietFlow TSF IME thành công.\n\nBạn có thể nhấn Win + Space để chuyển qua lại giữa tiếng Việt (VIE - VietFlow TSF) và tiếng Anh (ENG).",
                                         MB_OK | MB_ICONINFORMATION,
                                     );
-                                    DestroyWindow(hwnd);
-                                    return 0;
                                 } else {
                                     show_message(
                                         "Đã hủy đăng ký VietFlow TSF IME thành công.\nVietFlow tiếp tục hoạt động ở chế độ Hook truyền thống.",

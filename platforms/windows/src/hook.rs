@@ -338,6 +338,14 @@ impl HookState {
             && !(self.config.disable_on_non_unicode_window && self.non_unicode_window && self.config.charset == 0)
     }
 
+    /// In TSF mode, Windows language selection (VIE vs ENG) controls V/E switching
+    /// rather than the Hook-mode `user_enabled` flag; only app exclusions disable TIP.
+    #[inline]
+    pub fn effective_tsf_enabled(&self) -> bool {
+        (!self.is_foreground_excluded || self.manual_override)
+            && !(self.config.disable_on_non_unicode_window && self.non_unicode_window && self.config.charset == 0)
+    }
+
     /// Macros are allowed when they are globally enabled and either the app
     /// profile explicitly allows them, the active mode is Vietnamese, or the
     /// user opted into macros while typing is disabled.
@@ -649,8 +657,11 @@ unsafe fn is_non_us_layout(hwnd: HWND) -> bool {
     if layout.is_null() {
         return false;
     }
-    // Low word of an HKL is the input language identifier. 0x0409 = en-US.
-    (((layout as usize) & 0xFFFF) as u16) != 0x0409
+    let hkl_val = layout as usize;
+    let lang_id = (hkl_val & 0xFFFF) as u16;
+    let phys_id = ((hkl_val >> 16) & 0xFFFF) as u16;
+    // Allow US (0x0409) and Vietnamese (0x042A) backed by US physical layout (0x0409).
+    !(lang_id == 0x0409 || (lang_id == 0x042A && phys_id == 0x0409))
 }
 
 pub unsafe fn check_foreground_change(foreground: HWND) {
@@ -745,10 +756,11 @@ pub unsafe fn check_foreground_change(foreground: HWND) {
     state.sync_mouse_hook();
 
     let effective = state.effective_enabled();
+    let tsf_effective = state.effective_tsf_enabled();
     crate::tsf::sync_tsf_config_with_profile(
         &state.config,
         state.active_profile.as_ref(),
-        effective,
+        tsf_effective,
     );
     if old_excluded != state.is_foreground_excluded
         || old_non_us != state.non_us_layout
@@ -825,12 +837,13 @@ pub unsafe fn apply_config(config: AppConfig) {
 
     let tray_hwnd = state.tray_hwnd;
     let effective = state.effective_enabled();
+    let tsf_effective = state.effective_tsf_enabled();
     state.tsf_registered = crate::tsf::is_tsf_mode_active();
     state.sync_mouse_hook();
     crate::tsf::sync_tsf_config_with_profile(
         &state.config,
         state.active_profile.as_ref(),
-        effective,
+        tsf_effective,
     );
     drop(lock);
 
@@ -996,6 +1009,7 @@ pub unsafe fn uninstall_hook() {
 
 pub const WH_MOUSE_LL: i32 = 14;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
+pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_MBUTTONDOWN: u32 = 0x0207;
 
@@ -1006,10 +1020,14 @@ pub unsafe extern "system" fn low_level_mouse_proc(
 ) -> LRESULT {
     if n_code >= 0 {
         let msg = w_param as u32;
-        if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN)
-            && MOUSE_RESET_NEEDED.swap(false, Ordering::AcqRel)
+        if (msg == WM_LBUTTONDOWN
+            || msg == WM_LBUTTONUP
+            || msg == WM_RBUTTONDOWN
+            || msg == WM_MBUTTONDOWN)
+            && MOUSE_RESET_NEEDED.load(Ordering::Acquire)
         {
             if let Ok(mut lock) = STATE.try_lock() {
+                MOUSE_RESET_NEEDED.store(false, Ordering::Release);
                 if let Some(state) = lock.as_mut() {
                     state.engine.reset();
                     state.macro_buffer.clear();
@@ -1379,9 +1397,18 @@ pub unsafe extern "system" fn low_level_keyboard_proc(
         }
     }
 
+    // When TSF mode is registered, Windows Language Switcher (Win + Space between VIE and ENG)
+    // owns Vietnamese/English input completely. Never run WH_KEYBOARD_LL typing or AutoSwitch
+    // fallback in TSF mode, otherwise switching Windows to ENG still types Vietnamese via SendInput.
+    if state.tsf_registered {
+        state.engine.reset();
+        state.macro_buffer.clear();
+        state.english_word_buffer.clear();
+        return CallNextHookEx(null_mut(), n_code, w_param, l_param);
+    }
+
     // When Vietnamese typing is off, handle English keystroke buffering for smart
-    // AutoSwitch detection and macro expansion. This runs regardless of whether TSF
-    // is registered because standard TSF TIP is dormant in English mode.
+    // AutoSwitch detection and macro expansion.
     if !state.effective_enabled() {
         if is_key_down {
             if vk == VK_BACK {
@@ -1625,6 +1652,12 @@ pub unsafe extern "system" fn low_level_keyboard_proc(
     // Unmodified Backspace handling
     if is_key_down && vk == VK_BACK {
         let (backspaces, text) = state.engine.process_key('\x08');
+        if backspaces == 1 && text.is_empty() {
+            // Pass the physical Backspace straight through instead of swallowing
+            // and re-injecting via SendInput, eliminating cursor jitter.
+            drop(lock);
+            return CallNextHookEx(null_mut(), n_code, w_param, l_param);
+        }
         if backspaces > 0 || !text.is_empty() {
             if state.send_engine_output(backspaces, &text) {
                 return 1;
@@ -1937,9 +1970,10 @@ fn vk_to_char_with_layout(vk: u16, scan_code: u32, shift: bool, foreground_tid: 
         if tid != 0 {
             let hkl = GetKeyboardLayout(tid);
             if !hkl.is_null() {
-                // Fast path for standard US QWERTY (0x04090409): avoids
-                // MapVirtualKeyExW + ToUnicodeEx kernel transitions per keystroke.
-                if (hkl as usize) == 0x0409_0409 {
+                // Fast path for standard US QWERTY (0x04090409) or VIE with US QWERTY (0x0409042A):
+                // avoids MapVirtualKeyExW + ToUnicodeEx kernel transitions per keystroke.
+                let hkl_val = hkl as usize;
+                if hkl_val == 0x0409_0409 || hkl_val == 0x0409_042A {
                     return vk_to_char(vk, shift);
                 }
 
@@ -2661,11 +2695,15 @@ mod tests {
         assert_eq!(bk, 0);
         assert_eq!(out.as_str(), " ");
 
-        // Engine word buffer is empty after space delimiter.
-        // Backspace should not produce backspaces or inject raw keystrokes.
+        // Backspace after space passes through natively (0 synthetic backspaces) while reopening
+        // the previous syllable ("tiếng" / "tíeng") so subsequent tone edits apply seamlessly.
         let (bk_bs, out_bs) = engine.process_key_with_time('\x08', 0);
         assert_eq!(bk_bs, 0);
         assert_eq!(out_bs.as_str(), "");
+
+        let (bk_tone, out_tone) = engine.process_key_with_time('f', 0);
+        assert!(bk_tone > 0);
+        assert!(!out_tone.is_empty());
     }
 
     #[test]

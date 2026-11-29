@@ -13,12 +13,11 @@ can render:
 - `U+0102–0103`, `U+0110–0111`, `U+0128–0129`, `U+0168–0169`,
   `U+01A0–01A1`, `U+01AF–01B0`, `U+1EA0–1EF9` — Vietnamese
 - `U+0300`, `U+0301`, `U+0303`, `U+0309`, `U+0323` — combining marks
-- `U+2022` — bullet used by list rows
+- `U+2022`, `U+2190–2193`, `U+25B2`, `U+25BC` — bullet, arrows, and triangles
 - The 14 Nerd Font icon codepoints used by `src/theme.h`
-  (`F00C F013 F01A F021 F067 F07B F0C5 F0C7 F0E7 F0EC F11B F11C F1F8 F1FC`)
+  (`F00C F013 F021 F05A F067 F07B F0C5 F0C7 F0E7 F0EC F11B F11C F1F8 F1FC`), with `hmtx` converted to proportional GUI sidebearings (`lsb = 70`) so wide icons never overhang adjacent text
 
-Result: ~23 KB instead of ~2.4 MB. The atlas is also much smaller because
-`SetupFonts()` only requests those icon codepoints.
+Result: ~24 KB instead of ~2.4 MB. The GPU font atlas is also minimal because `SetupFonts()` only rasterizes those 14 icon codepoints.
 
 `VietFlowTrayVE.ttf` is a separate, icon-only font containing exactly the `V`
 and `E` glyph outlines used by the native tray renderer and the UI preview:

@@ -20,6 +20,99 @@ static ID3D11RenderTargetView* g_mainRenderTargetView = nullptr;
 static UINT                    g_ResizeWidth = 0, g_ResizeHeight = 0;
 static float                   g_dpi_scale = 1.0f;
 static bool                    g_ui_ready = false;
+static bool                    g_compact_mode = true;
+static int                     g_active_ui_theme = 0;
+
+static constexpr float COMPACT_WIN_W = 560.0f;
+static constexpr float COMPACT_WIN_H = 518.0f;
+static constexpr float COMPACT_MIN_W = 530.0f;
+static constexpr float COMPACT_MIN_H = 504.0f;
+
+static constexpr float EXPANDED_WIN_W = 940.0f;
+static constexpr float EXPANDED_WIN_H = 650.0f;
+static constexpr float EXPANDED_MIN_W = 780.0f;
+static constexpr float EXPANDED_MIN_H = 560.0f;
+
+static UINT QueryWindowDpiOrDefault(HWND hwnd) {
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (hUser32 && hwnd) {
+        typedef UINT(WINAPI* PFN_GetDpiForWindow)(HWND);
+        auto pfn = (PFN_GetDpiForWindow)GetProcAddress(hUser32, "GetDpiForWindow");
+        if (pfn) {
+            UINT win_dpi = pfn(hwnd);
+            if (win_dpi > 0) return win_dpi;
+        }
+    }
+    return (UINT)(g_dpi_scale * 96.0f + 0.5f);
+}
+
+static void AdjustClientRectForDpi(RECT* rect, DWORD style, DWORD ex_style, UINT dpi) {
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (hUser32 && dpi > 0) {
+        typedef BOOL(WINAPI* PFN_AdjustWindowRectExForDpi)(LPRECT, DWORD, BOOL, DWORD, UINT);
+        auto pfn = (PFN_AdjustWindowRectExForDpi)GetProcAddress(hUser32, "AdjustWindowRectExForDpi");
+        if (pfn && pfn(rect, style, FALSE, ex_style, dpi)) {
+            return;
+        }
+    }
+    AdjustWindowRectEx(rect, style, FALSE, ex_style);
+}
+
+void SyncWindowThemeChrome(HWND hwnd, int ui_theme) {
+    g_active_ui_theme = ui_theme;
+    if (!hwnd) return;
+    BOOL dark_mode = ResolveIsDarkTheme(ui_theme) ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark_mode, sizeof(dark_mode));
+}
+
+void SetWindowCompactMode(HWND hwnd, bool compact, bool resize_window) {
+    g_compact_mode = compact;
+    if (!hwnd || !resize_window) return;
+
+    const UINT win_dpi = QueryWindowDpiOrDefault(hwnd);
+    const float scale = win_dpi > 0 ? ((float)win_dpi / 96.0f) : g_dpi_scale;
+    const LONG target_client_w = (LONG)((compact ? COMPACT_WIN_W : EXPANDED_WIN_W) * scale + 0.5f);
+    const LONG target_client_h = (LONG)((compact ? COMPACT_WIN_H : EXPANDED_WIN_H) * scale + 0.5f);
+    RECT desired = { 0, 0, target_client_w, target_client_h };
+    DWORD style = (DWORD)GetWindowLongW(hwnd, GWL_STYLE);
+    DWORD ex_style = (DWORD)GetWindowLongW(hwnd, GWL_EXSTYLE);
+    AdjustClientRectForDpi(&desired, style, ex_style, win_dpi);
+
+    int new_w = desired.right - desired.left;
+    int new_h = desired.bottom - desired.top;
+
+    RECT cur = {};
+    GetWindowRect(hwnd, &cur);
+    const int center_x = (cur.left + cur.right) / 2;
+    const int center_y = (cur.top + cur.bottom) / 2;
+    int new_x = center_x - new_w / 2;
+    int new_y = center_y - new_h / 2;
+
+    MONITORINFO mi = { sizeof(mi) };
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+        if (new_x + new_w > mi.rcWork.right) new_x = mi.rcWork.right - new_w;
+        if (new_y + new_h > mi.rcWork.bottom) new_y = mi.rcWork.bottom - new_h;
+        if (new_x < mi.rcWork.left) new_x = mi.rcWork.left;
+        if (new_y < mi.rcWork.top) new_y = mi.rcWork.top;
+    }
+
+    if (IsZoomed(hwnd) && compact) {
+        ShowWindow(hwnd, SW_RESTORE);
+    }
+    SetWindowPos(hwnd, nullptr, new_x, new_y, new_w, new_h, SWP_NOZORDER | SWP_NOACTIVATE);
+
+    // Guarantee exact client dimensions if Windows frame metrics differed
+    RECT actual_client = {};
+    if (GetClientRect(hwnd, &actual_client)) {
+        const int diff_w = target_client_w - (actual_client.right - actual_client.left);
+        const int diff_h = target_client_h - (actual_client.bottom - actual_client.top);
+        if (diff_w != 0 || diff_h != 0) {
+            new_w += diff_w;
+            new_h += diff_h;
+            SetWindowPos(hwnd, nullptr, new_x, new_y, new_w, new_h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
 
 static bool CreateRenderTarget() {
     ID3D11Texture2D* pBackBuffer = nullptr;
@@ -96,7 +189,7 @@ static void RebuildUiForDpi(float dpi_scale) {
 
     ImGui_ImplDX11_InvalidateDeviceObjects();
     ImGui_ImplDX11_CreateDeviceObjects();
-    ApplyTheme(dpi_scale);
+    ApplyTheme(dpi_scale, g_active_ui_theme);
 }
 
 static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -105,11 +198,13 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     switch (msg) {
         case WM_GETMINMAXINFO: {
-            // Keep the client area large enough for the tab bar + content so
-            // widgets cannot overlap when the user shrinks the window.
             MINMAXINFO* mmi = (MINMAXINFO*)lParam;
-            RECT r = { 0, 0, (LONG)(760.0f * g_dpi_scale), (LONG)(560.0f * g_dpi_scale) };
-            AdjustWindowRectEx(&r, WS_OVERLAPPEDWINDOW, FALSE, 0);
+            const UINT dpi = QueryWindowDpiOrDefault(hWnd);
+            const float scale = dpi > 0 ? ((float)dpi / 96.0f) : g_dpi_scale;
+            const float min_w = g_compact_mode ? COMPACT_MIN_W : EXPANDED_MIN_W;
+            const float min_h = g_compact_mode ? COMPACT_MIN_H : EXPANDED_MIN_H;
+            RECT r = { 0, 0, (LONG)(min_w * scale + 0.5f), (LONG)(min_h * scale + 0.5f) };
+            AdjustClientRectForDpi(&r, WS_OVERLAPPEDWINDOW, 0, dpi);
             mmi->ptMinTrackSize.x = r.right - r.left;
             mmi->ptMinTrackSize.y = r.bottom - r.top;
             return 0;
@@ -186,8 +281,20 @@ int RunAppWindow(const std::string& config_path, bool convert_mode, void (*on_sa
     if (dpi_scale <= 0.0f) dpi_scale = 1.0f;
     g_dpi_scale = dpi_scale;
 
-    const int init_w = (int)(980.0f * dpi_scale);
-    const int init_h = (int)(660.0f * dpi_scale);
+    Config init_cfg;
+    init_cfg.Load(config_path.empty() ? Config::GetDefaultConfigPath() : config_path);
+    g_compact_mode = convert_mode ? false : init_cfg.compact_mode;
+    g_active_ui_theme = init_cfg.ui_theme;
+
+    RECT init_rect = {
+        0,
+        0,
+        (LONG)((g_compact_mode ? COMPACT_WIN_W : EXPANDED_WIN_W) * dpi_scale + 0.5f),
+        (LONG)((g_compact_mode ? COMPACT_WIN_H : EXPANDED_WIN_H) * dpi_scale + 0.5f)
+    };
+    AdjustClientRectForDpi(&init_rect, WS_OVERLAPPEDWINDOW, 0, dpi);
+    const int init_w = init_rect.right - init_rect.left;
+    const int init_h = init_rect.bottom - init_rect.top;
 
     // Center inside the primary monitor's work area (excludes taskbar) instead
     // of the full virtual screen, which is wrong on multi-monitor setups.
@@ -220,7 +327,7 @@ int RunAppWindow(const std::string& config_path, bool convert_mode, void (*on_sa
     SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)hIconBig);
     SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)hIconSmall);
 
-    // Query exact DPI for window if available
+    // Query exact DPI for window if available and guarantee exact client rect
     if (hUser32) {
         typedef UINT(WINAPI* PFN_GetDpiForWindow)(HWND);
         auto pfn = (PFN_GetDpiForWindow)GetProcAddress(hUser32, "GetDpiForWindow");
@@ -233,10 +340,9 @@ int RunAppWindow(const std::string& config_path, bool convert_mode, void (*on_sa
             }
         }
     }
-
-    // Windows 11 Dark Mode Title Bar
-    BOOL dark_mode = TRUE;
-    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark_mode, sizeof(dark_mode));
+    // Sync title bar light/dark mode and enforce exact DPI-scaled client area before D3D11 init
+    SyncWindowThemeChrome(hwnd, g_active_ui_theme);
+    SetWindowCompactMode(hwnd, g_compact_mode, true);
 
     if (!CreateDeviceD3D(hwnd)) {
         CleanupDeviceD3D();
@@ -257,7 +363,7 @@ int RunAppWindow(const std::string& config_path, bool convert_mode, void (*on_sa
     io.IniFilename = nullptr;
 
     SetupFonts(io, dpi_scale);
-    ApplyTheme(dpi_scale);
+    ApplyTheme(dpi_scale, g_active_ui_theme);
 
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
@@ -327,7 +433,8 @@ int RunAppWindow(const std::string& config_path, bool convert_mode, void (*on_sa
         ui_mgr.Render();
 
         ImGui::Render();
-        const float clear_color[4] = { 0.06f, 0.07f, 0.09f, 1.00f };
+        const ImVec4 cc = GetThemeClearColor();
+        const float clear_color[4] = { cc.x, cc.y, cc.z, cc.w };
         g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
         g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clear_color);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());

@@ -582,63 +582,58 @@ pub fn is_tsf_registered() -> bool {
             return false;
         }
 
-        // 2. Verify CTF TIP LanguageProfile exists in HKLM or HKCU
-        let tip_subkey_hklm = to_wide(&format!("SOFTWARE\\Microsoft\\CTF\\TIP\\{CLSID_STR}\\LanguageProfile\\0x00000409\\{PROFILE_STR}\0"));
-        let mut hkey_tip: HKEY = std::ptr::null_mut();
-        let hklm_profile_ok = RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            tip_subkey_hklm.as_ptr(),
-            0,
-            KEY_READ,
-            &mut hkey_tip,
-        ) == 0;
-        if hklm_profile_ok {
-            RegCloseKey(hkey_tip);
-        }
+        // 2. Verify CTF TIP LanguageProfile exists in HKLM or HKCU (0x0000042a primary, 0x00000409 legacy fallback)
+        let check_profile = |hive: HKEY, prefix: &str, lang: &str| -> bool {
+            let subkey = to_wide(&format!(
+                "{prefix}\\Microsoft\\CTF\\TIP\\{CLSID_STR}\\LanguageProfile\\{lang}\\{PROFILE_STR}\0"
+            ));
+            let mut hk: HKEY = std::ptr::null_mut();
+            let ok = RegOpenKeyExW(hive, subkey.as_ptr(), 0, KEY_READ, &mut hk) == 0;
+            if ok {
+                RegCloseKey(hk);
+            }
+            ok
+        };
 
-        let tip_subkey_hkcu = to_wide(&format!("Software\\Microsoft\\CTF\\TIP\\{CLSID_STR}\\LanguageProfile\\0x00000409\\{PROFILE_STR}\0"));
-        let mut hkey_hkcu_prof: HKEY = std::ptr::null_mut();
-        let hkcu_profile_ok = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            tip_subkey_hkcu.as_ptr(),
-            0,
-            KEY_READ,
-            &mut hkey_hkcu_prof,
-        ) == 0;
-        if hkcu_profile_ok {
-            RegCloseKey(hkey_hkcu_prof);
-        }
+        let hklm_profile_ok = check_profile(HKEY_LOCAL_MACHINE, "SOFTWARE", "0x0000042a")
+            || check_profile(HKEY_LOCAL_MACHINE, "SOFTWARE", "0x00000409");
+        let hkcu_profile_ok = check_profile(HKEY_CURRENT_USER, "Software", "0x0000042a")
+            || check_profile(HKEY_CURRENT_USER, "Software", "0x00000409");
 
         if !hklm_profile_ok && !hkcu_profile_ok {
             return false;
         }
 
         // 3. If present in HKCU, make sure Enable != 0
-        let hkcu_subkey = to_wide(&format!("Software\\Microsoft\\CTF\\TIP\\{CLSID_STR}\\LanguageProfile\\0x00000409\\{PROFILE_STR}\0"));
-        let mut hkey_hkcu: HKEY = std::ptr::null_mut();
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            hkcu_subkey.as_ptr(),
-            0,
-            KEY_READ,
-            &mut hkey_hkcu,
-        ) == 0
-        {
-            let mut enable_val: u32 = 0;
-            let mut val_type: u32 = 0;
-            let mut val_size: u32 = std::mem::size_of::<u32>() as u32;
-            let enable_name = to_wide("Enable\0");
-            let query_res = windows_sys::Win32::System::Registry::RegQueryValueExW(
-                hkey_hkcu,
-                enable_name.as_ptr(),
-                std::ptr::null_mut(),
-                &mut val_type,
-                &mut enable_val as *mut u32 as *mut u8,
-                &mut val_size,
-            );
-            RegCloseKey(hkey_hkcu);
-            if query_res == 0 && enable_val == 0 {
-                return false;
+        for lang in ["0x0000042a", "0x00000409"] {
+            let hkcu_subkey = to_wide(&format!(
+                "Software\\Microsoft\\CTF\\TIP\\{CLSID_STR}\\LanguageProfile\\{lang}\\{PROFILE_STR}\0"
+            ));
+            let mut hkey_hkcu: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                hkcu_subkey.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey_hkcu,
+            ) == 0
+            {
+                let mut enable_val: u32 = 0;
+                let mut val_type: u32 = 0;
+                let mut val_size: u32 = std::mem::size_of::<u32>() as u32;
+                let enable_name = to_wide("Enable\0");
+                let query_res = windows_sys::Win32::System::Registry::RegQueryValueExW(
+                    hkey_hkcu,
+                    enable_name.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut val_type,
+                    &mut enable_val as *mut u32 as *mut u8,
+                    &mut val_size,
+                );
+                RegCloseKey(hkey_hkcu);
+                if query_res == 0 && enable_val == 0 {
+                    return false;
+                }
             }
         }
 
@@ -783,6 +778,35 @@ fn require_tsf_mutation_outside_test() -> Result<(), String> {
     Ok(())
 }
 
+/// Removes redundant plain Vietnamese keyboard layouts (`042A:0000042A` "VIE - Vietnamese"
+/// and `042A:00000409` "VIE - US") so Windows `Win + Space` shows only `ENG` and `VietFlow TSF`.
+pub fn cleanup_redundant_vietnamese_layouts() {
+    call_install_layout_or_tip("042A:0000042A", true);
+    call_install_layout_or_tip("042A:00000409", true);
+    unsafe {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegDeleteValueW(hKey: HKEY, lpValueName: *const u16) -> i32;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn UnloadKeyboardLayout(hkl: *mut c_void) -> i32;
+        }
+        let mut hsub: HKEY = std::ptr::null_mut();
+        let sub_path = to_wide("Keyboard Layout\\Substitutes\0");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub_path.as_ptr(), 0, 0x0002 /* KEY_SET_VALUE */, &mut hsub) == 0 && !hsub.is_null() {
+            for name in ["0000042a\0", "0000042A\0", "d001042a\0", "d001042A\0"] {
+                let w = to_wide(name);
+                let _ = RegDeleteValueW(hsub, w.as_ptr());
+            }
+            RegCloseKey(hsub);
+        }
+        for hkl_val in [0x0409_042Ausize, 0x042A_042Ausize, 0xD001_042Ausize, 0xF001_042Ausize] {
+            let _ = UnloadKeyboardLayout(hkl_val as *mut c_void);
+        }
+    }
+}
+
 /// Registers the VietFlow TSF in-process COM DLL via regsvr32 with elevation.
 pub fn register_tsf() -> Result<(), String> {
     require_tsf_mutation_outside_test()?;
@@ -811,9 +835,10 @@ pub fn register_tsf() -> Result<(), String> {
     let params = format!("/s \"{}\"", dll.to_string_lossy());
     run_elevated_wait("regsvr32.exe", &params)?;
 
-    // 2. Add layout to active user keyboard layout list via input.dll (English US only)
-    call_install_layout_or_tip(&format!("0409:{CLSID_STR}{PROFILE_STR}"), false);
-    call_install_layout_or_tip(&format!("042a:{CLSID_STR}{PROFILE_STR}"), true);
+    // 2. Add layout to active user keyboard layout list via input.dll (Vietnamese 042A, remove old 0409 & plain VIE HKLs)
+    call_install_layout_or_tip(&format!("0409:{CLSID_STR}{PROFILE_STR}"), true);
+    call_install_layout_or_tip(&format!("042A:{CLSID_STR}{PROFILE_STR}"), false);
+    cleanup_redundant_vietnamese_layouts();
 
     Ok(())
 }
@@ -865,6 +890,9 @@ pub fn unregister_tsf() -> Result<(), String> {
         ));
         delete_hkcu_tree(&format!(
             "Software\\Microsoft\\CTF\\SortOrder\\Language\\00000409\\{CLSID_STR}"
+        ));
+        delete_hkcu_tree(&format!(
+            "Software\\Microsoft\\CTF\\SortOrder\\Language\\0000042a\\{CLSID_STR}"
         ));
         delete_hkcu_tree(&format!(
             "Software\\Microsoft\\CTF\\SortOrder\\Language\\00000409\\{LEGACY_CLSID_STR}"

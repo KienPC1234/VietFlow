@@ -190,6 +190,9 @@ bool Config::Load(const std::string& custom_path, bool use_backup) {
         injection_mode = NormalizeInjectionMode(j.value("injection_mode", injection_mode));
         start_with_windows = j.value("start_with_windows", start_with_windows);
         notification_sound = j.value("notification_sound", notification_sound);
+        compact_mode = j.value("compact_mode", compact_mode);
+        ui_theme = j.value("ui_theme", ui_theme);
+        suppress_ime_conflict_warning = j.value("suppress_ime_conflict_warning", suppress_ime_conflict_warning);
         use_tsf = j.value("use_tsf", use_tsf);
         typing_timeout_ms = j.value("typing_timeout_ms", typing_timeout_ms);
         hotkey_mode = j.value("hotkey_mode", hotkey_mode);
@@ -260,6 +263,7 @@ bool Config::Load(const std::string& custom_path, bool use_backup) {
         // Removed UserCustom (6) migrates cleanly to Telex (0).
         method = (method >= 0 && method <= 5) ? method : 0;
         charset = std::clamp(charset, 0, 3);
+        ui_theme = std::clamp(ui_theme, 0, 2);
         typing_timeout_ms = std::clamp<uint64_t>(typing_timeout_ms, 0, 10000);
         for (auto& entry : app_profiles) {
             AppProfile& profile = entry.second;
@@ -306,6 +310,9 @@ bool Config::Save(const std::string& custom_path) const {
         j["injection_mode"] = injection_mode;
         j["start_with_windows"] = start_with_windows;
         j["notification_sound"] = notification_sound;
+        j["compact_mode"] = compact_mode;
+        j["ui_theme"] = ui_theme;
+        j["suppress_ime_conflict_warning"] = suppress_ime_conflict_warning;
         j["use_tsf"] = use_tsf;
         j["typing_timeout_ms"] = typing_timeout_ms;
         j["hotkey_mode"] = hotkey_mode;

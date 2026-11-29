@@ -23,7 +23,12 @@ namespace vietflow {
 void SetEmbeddedFontData(const void* data, size_t size);
 void SetTrayFontData(const void* data, size_t size);
 ImFont* TrayFont();
-void ApplyTheme(float dpi_scale = 1.0f);
+
+// ui_theme: 0 = Follow Windows, 1 = Soft Dark, 2 = Clean Light
+bool ResolveIsDarkTheme(int ui_theme);
+bool IsDarkTheme();
+ImVec4 GetThemeClearColor();
+void ApplyTheme(float dpi_scale = 1.0f, int ui_theme = 0);
 void SetupFonts(ImGuiIO& io, float dpi_scale = 1.0f);
 
 // Current UI scale (1.0 at 96 DPI). Every hard-coded pixel size must go through

@@ -31,12 +31,14 @@ public:
     void SetOnSavedCallback(std::function<void()> cb) { on_saved_cb_ = cb; }
 
 private:
+    void RenderCompact();
     void PageOverview();
     void PageTyping();
     void PageMacros();
     void PageApps();
     void PageTrayIcon();
     void PageAbout();
+    void ApplyUserThemeAndMode(bool mode_changed);
 
     Config config_;
     std::string config_path_;
