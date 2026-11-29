@@ -11,6 +11,8 @@
 #include <string>
 #include "ipc.h"
 #include "debug_log.h"
+#include "display_attribute.h"
+#include "langbar_button.h"
 #include "../../ffi/vietflow_core.h"
 
 extern LONG g_cDllRef;
@@ -20,7 +22,9 @@ class CVietFlowTip : public ITfTextInputProcessorEx,
                      public ITfThreadFocusSink,
                      public ITfActiveLanguageProfileNotifySink,
                      public ITfKeyEventSink,
-                     public ITfCompositionSink
+                     public ITfCompositionSink,
+                     public ITfTextEditSink,
+                     public ITfDisplayAttributeProvider
 {
 public:
     CVietFlowTip();
@@ -63,27 +67,46 @@ public:
     // ITfCompositionSink
     STDMETHODIMP OnCompositionTerminated(TfEditCookie ecWrite, ITfComposition* pComposition) override;
 
+    // ITfTextEditSink
+    STDMETHODIMP OnEndEdit(ITfContext* pic, TfEditCookie ecReadOnly, ITfEditRecord* pEditRecord) override;
+
+    // ITfDisplayAttributeProvider
+    STDMETHODIMP EnumDisplayAttributeInfo(IEnumTfDisplayAttributeInfo** ppEnum) override;
+    STDMETHODIMP GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttributeInfo** ppInfo) override;
+
 private:
     void RequestEditSession(ITfContext* pContext, ITfEditSession* pSession);
+    bool RequestEditSessionSync(ITfContext* pContext, ITfEditSession* pSession);
+    bool QueryIsOurProfileActive() const;
+    void AttachTextEditSink(ITfContext* pic);
+    void DetachTextEditSink();
     void SyncConfig();
     void FinishCompositionWithBreak(ITfContext* pContext, wchar_t breakChar);
+    bool FinishCompositionWithForwardedSpace(ITfContext* pContext);
     void ClearAndEndComposition(ITfContext* pContext);
     void EndComposition(ITfContext* pContext);
-    void ReplaceAndEndComposition(ITfContext* pContext, const std::wstring& text);
+    void ReplaceAndEndComposition(ITfContext* pContext, const std::wstring& text, bool resetLineHistory = false);
 
     static bool IsModifierPressed();
     static std::wstring Utf8ToWide(const std::string& str);
 
     LONG m_cRef;
     TfClientId m_clientId;
+    TfGuidAtom m_gaDisplayAttribute;
     ITfThreadMgr* m_pThreadMgr;
     ITfComposition* m_pComposition;
+    ITfContext* m_pTextEditContext;
+    CLangBarItemButton* m_pLangBarButton;
     VfEngine* m_pEngine;
     SharedConfigReader m_configReader;
     TsfSharedConfig m_currentConfig;
     bool m_configInitialized;
+    bool m_isProfileActive;
+    bool m_inEditSession;
+    ULONGLONG m_lastKeyDownTick;
 
     DWORD m_dwThreadMgrEventSinkCookie;
     DWORD m_dwThreadFocusSinkCookie;
     DWORD m_dwActiveLanguageProfileNotifySinkCookie;
+    DWORD m_dwTextEditSinkCookie;
 };

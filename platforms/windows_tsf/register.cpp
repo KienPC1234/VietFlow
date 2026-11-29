@@ -55,6 +55,54 @@ static void RegDeleteSubTree(HKEY hRoot, const wchar_t* subKey) {
     RegDeleteTreeW(hRoot, subKey);
 }
 
+static void RegDeleteVal(HKEY hRoot, const wchar_t* subKey, const wchar_t* valName) {
+    HKEY hSub = nullptr;
+    if (RegOpenKeyExW(hRoot, subKey, 0, KEY_SET_VALUE, &hSub) == ERROR_SUCCESS && hSub) {
+        RegDeleteValueW(hSub, valName);
+        RegCloseKey(hSub);
+    }
+}
+
+// Remove auto-spawned plain Vietnamese HKL entries (VIE - Vietnamese 042A:0000042A and
+// VIE - US 042A:00000409) so Win+Space shows only ENG and VietFlow TSF.
+static void CleanupRedundantVietnameseLayouts() {
+    CallInstallLayoutOrTip(L"042A:0000042A", true);
+    CallInstallLayoutOrTip(L"042A:00000409", true);
+
+    RegDeleteVal(HKEY_CURRENT_USER, L"Keyboard Layout\\Substitutes", L"0000042a");
+    RegDeleteVal(HKEY_CURRENT_USER, L"Keyboard Layout\\Substitutes", L"0000042A");
+    RegDeleteVal(HKEY_CURRENT_USER, L"Keyboard Layout\\Substitutes", L"d001042a");
+    RegDeleteVal(HKEY_CURRENT_USER, L"Keyboard Layout\\Substitutes", L"d001042A");
+
+    HKEY hPreload = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Keyboard Layout\\Preload", 0, KEY_READ | KEY_SET_VALUE, &hPreload) == ERROR_SUCCESS && hPreload) {
+        wchar_t valName[64] = {};
+        wchar_t valData[64] = {};
+        std::wstring toDelete[16];
+        size_t delCount = 0;
+        for (DWORD idx = 0; ; ++idx) {
+            DWORD nameCch = 64;
+            DWORD dataBytes = sizeof(valData);
+            DWORD type = 0;
+            if (RegEnumValueW(hPreload, idx, valName, &nameCch, nullptr, &type, reinterpret_cast<LPBYTE>(valData), &dataBytes) != ERROR_SUCCESS) {
+                break;
+            }
+            if (type == REG_SZ && (_wcsicmp(valData, L"0000042a") == 0 || _wcsicmp(valData, L"d001042a") == 0)) {
+                if (delCount < 16) toDelete[delCount++] = valName;
+            }
+        }
+        for (size_t i = 0; i < delCount; ++i) {
+            RegDeleteValueW(hPreload, toDelete[i].c_str());
+        }
+        RegCloseKey(hPreload);
+    }
+
+    const UINT_PTR phantomHkls[] = { 0x0409042A, 0x042A042A, 0xF001042A, 0xD001042A };
+    for (UINT_PTR h : phantomHkls) {
+        UnloadKeyboardLayout(reinterpret_cast<HKL>(h));
+    }
+}
+
 static void CleanupLegacyRegistrations() {
     std::wstring oldLayout0409 = std::wstring(L"0409:") + c_szLegacyClsidStr + c_szLegacyProfileStr;
     std::wstring oldLayout042a = std::wstring(L"042A:") + c_szLegacyClsidStr + c_szLegacyProfileStr;
@@ -106,18 +154,34 @@ HRESULT RegisterServer(HMODULE hModule) {
     RegSetString(HKEY_CLASSES_ROOT, inprocSubkeyHkcr.c_str(), nullptr, modPath);
     RegSetString(HKEY_CLASSES_ROOT, inprocSubkeyHkcr.c_str(), L"ThreadingModel", L"Apartment");
 
-    // 2. Direct HKLM & HKCU CTF TIP LanguageProfile writes (without icon and without SubstituteLayout)
+    // 2. Clean up prior 0x0409 profile so VietFlow TSF appears cleanly under VIE (0x042A)
+    std::wstring oldProfHklm0409 = std::wstring(L"SOFTWARE\\Microsoft\\CTF\\TIP\\") + c_szClsidStr +
+                                   L"\\LanguageProfile\\0x00000409";
+    std::wstring oldProfHkcu0409 = std::wstring(L"Software\\Microsoft\\CTF\\TIP\\") + c_szClsidStr +
+                                   L"\\LanguageProfile\\0x00000409";
+    RegDeleteSubTree(HKEY_LOCAL_MACHINE, oldProfHklm0409.c_str());
+    RegDeleteSubTree(HKEY_CURRENT_USER, oldProfHkcu0409.c_str());
+
+    // Direct HKLM & HKCU CTF TIP LanguageProfile writes under Vietnamese (0x042A)
+    // with embedded VietFlow-TSF icon (index 0). Do NOT set SubstituteLayout, which
+    // causes Windows input.dll to spawn an extra plain "VIE - US" HKL in Win+Space.
     std::wstring profileKeyHklm = std::wstring(L"SOFTWARE\\Microsoft\\CTF\\TIP\\") + c_szClsidStr +
-                                  L"\\LanguageProfile\\0x00000409\\" + c_szProfileStr;
+                                  L"\\LanguageProfile\\0x0000042a\\" + c_szProfileStr;
     RegSetString(HKEY_LOCAL_MACHINE, profileKeyHklm.c_str(), L"Description", c_szTextServiceProfileName);
     RegSetString(HKEY_LOCAL_MACHINE, profileKeyHklm.c_str(), L"Display Description", c_szTextServiceProfileName);
+    RegSetString(HKEY_LOCAL_MACHINE, profileKeyHklm.c_str(), L"IconFile", modPath);
+    RegSetDword(HKEY_LOCAL_MACHINE, profileKeyHklm.c_str(), L"IconIndex", 0);
+    RegDeleteVal(HKEY_LOCAL_MACHINE, profileKeyHklm.c_str(), L"SubstituteLayout");
     RegSetDword(HKEY_LOCAL_MACHINE, profileKeyHklm.c_str(), L"Enable", 1);
     RegSetDword(HKEY_LOCAL_MACHINE, profileKeyHklm.c_str(), L"ProfileFlags", 0);
 
     std::wstring profileKeyHkcu = std::wstring(L"Software\\Microsoft\\CTF\\TIP\\") + c_szClsidStr +
-                                  L"\\LanguageProfile\\0x00000409\\" + c_szProfileStr;
+                                  L"\\LanguageProfile\\0x0000042a\\" + c_szProfileStr;
     RegSetString(HKEY_CURRENT_USER, profileKeyHkcu.c_str(), L"Description", c_szTextServiceProfileName);
     RegSetString(HKEY_CURRENT_USER, profileKeyHkcu.c_str(), L"Display Description", c_szTextServiceProfileName);
+    RegSetString(HKEY_CURRENT_USER, profileKeyHkcu.c_str(), L"IconFile", modPath);
+    RegSetDword(HKEY_CURRENT_USER, profileKeyHkcu.c_str(), L"IconIndex", 0);
+    RegDeleteVal(HKEY_CURRENT_USER, profileKeyHkcu.c_str(), L"SubstituteLayout");
     RegSetDword(HKEY_CURRENT_USER, profileKeyHkcu.c_str(), L"Enable", 1);
 
     // 3. Register TSF Categories via COM (matching Microsoft SampleIME)
@@ -127,6 +191,7 @@ HRESULT RegisterServer(HMODULE hModule) {
     if (SUCCEEDED(hrCat) && pCatMgr) {
         const GUID categories[] = {
             GUID_TFCAT_TIP_KEYBOARD,
+            GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
             GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
             GUID_TFCAT_TIPCAP_SECUREMODE,
             GUID_TFCAT_TIPCAP_COMLESS,
@@ -139,21 +204,22 @@ HRESULT RegisterServer(HMODULE hModule) {
         pCatMgr->Release();
     }
 
-    // 4. Register Modern TSF Profile via ITfInputProcessorProfileMgr (hklSubstitute = NULL)
+    // 4. Register Modern TSF Profile via ITfInputProcessorProfileMgr under VIE (0x042A)
     ITfInputProcessorProfileMgr* pProfMgrV2 = nullptr;
     HRESULT hrProfV2 = CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER, IID_ITfInputProcessorProfileMgr, (void**)&pProfMgrV2);
     VF_LOG(L"RegisterServer: CoCreateInstance(ITfInputProcessorProfileMgr) hr=0x%08X", hrProfV2);
     if (SUCCEEDED(hrProfV2) && pProfMgrV2) {
+        pProfMgrV2->UnregisterProfile(CLSID_VietFlowTip, c_langidEnglishUS, GUID_VietFlowProfile, 0);
         HRESULT hrReg = pProfMgrV2->RegisterProfile(
             CLSID_VietFlowTip,
-            c_langidEnglishUS,
+            c_langidVietnamese,
             GUID_VietFlowProfile,
             c_szTextServiceProfileName,
             static_cast<ULONG>(wcslen(c_szTextServiceProfileName)),
             modPath,
             static_cast<ULONG>(wcslen(modPath)),
             0,
-            NULL,
+            nullptr,
             0,
             TRUE,
             0
@@ -163,12 +229,13 @@ HRESULT RegisterServer(HMODULE hModule) {
         pProfMgrV2->Release();
     }
 
-    // 5. Install active keyboard layout via input.dll (English US only)
+    // 5. Install active keyboard layout via input.dll (Vietnamese 042A, remove old 0409 & redundant plain VIE HKLs)
     std::wstring layout0409 = std::wstring(L"0409:") + c_szClsidStr + c_szProfileStr;
     std::wstring layout042a = std::wstring(L"042A:") + c_szClsidStr + c_szProfileStr;
-    CallInstallLayoutOrTip(layout0409, false);
-    CallInstallLayoutOrTip(layout042a, true);
-    VF_LOG(L"RegisterServer: CallInstallLayoutOrTip completed for %s", layout0409.c_str());
+    CallInstallLayoutOrTip(layout0409, true);
+    CallInstallLayoutOrTip(layout042a, false);
+    CleanupRedundantVietnameseLayouts();
+    VF_LOG(L"RegisterServer: CallInstallLayoutOrTip completed for %s", layout042a.c_str());
 
     return S_OK;
 }
@@ -188,6 +255,7 @@ HRESULT UnregisterServer() {
     if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER, IID_ITfCategoryMgr, (void**)&pCatMgr)) && pCatMgr) {
         const GUID categories[] = {
             GUID_TFCAT_TIP_KEYBOARD,
+            GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
             GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
             GUID_TFCAT_TIPCAP_SECUREMODE,
             GUID_TFCAT_TIPCAP_COMLESS,
@@ -218,8 +286,10 @@ HRESULT UnregisterServer() {
     // 4. Delete registry trees from HKLM, HKCU, and HKCR
     std::wstring tipCtfHklm = std::wstring(L"SOFTWARE\\Microsoft\\CTF\\TIP\\") + c_szClsidStr;
     std::wstring tipCtfHkcu = std::wstring(L"Software\\Microsoft\\CTF\\TIP\\") + c_szClsidStr;
-    std::wstring sortHkcu = std::wstring(L"Software\\Microsoft\\CTF\\SortOrder\\Language\\00000409\\") + c_szClsidStr;
-    std::wstring sortHklm = std::wstring(L"SOFTWARE\\Microsoft\\CTF\\SortOrder\\Language\\00000409\\") + c_szClsidStr;
+    std::wstring sortHkcu0409 = std::wstring(L"Software\\Microsoft\\CTF\\SortOrder\\Language\\00000409\\") + c_szClsidStr;
+    std::wstring sortHklm0409 = std::wstring(L"SOFTWARE\\Microsoft\\CTF\\SortOrder\\Language\\00000409\\") + c_szClsidStr;
+    std::wstring sortHkcu042a = std::wstring(L"Software\\Microsoft\\CTF\\SortOrder\\Language\\0000042a\\") + c_szClsidStr;
+    std::wstring sortHklm042a = std::wstring(L"SOFTWARE\\Microsoft\\CTF\\SortOrder\\Language\\0000042a\\") + c_szClsidStr;
 
     std::wstring clsidHklm = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + c_szClsidStr;
     std::wstring clsidHkcu = std::wstring(L"Software\\Classes\\CLSID\\") + c_szClsidStr;
@@ -227,8 +297,10 @@ HRESULT UnregisterServer() {
 
     RegDeleteSubTree(HKEY_LOCAL_MACHINE, tipCtfHklm.c_str());
     RegDeleteSubTree(HKEY_CURRENT_USER, tipCtfHkcu.c_str());
-    RegDeleteSubTree(HKEY_CURRENT_USER, sortHkcu.c_str());
-    RegDeleteSubTree(HKEY_LOCAL_MACHINE, sortHklm.c_str());
+    RegDeleteSubTree(HKEY_CURRENT_USER, sortHkcu0409.c_str());
+    RegDeleteSubTree(HKEY_LOCAL_MACHINE, sortHklm0409.c_str());
+    RegDeleteSubTree(HKEY_CURRENT_USER, sortHkcu042a.c_str());
+    RegDeleteSubTree(HKEY_LOCAL_MACHINE, sortHklm042a.c_str());
     RegDeleteSubTree(HKEY_LOCAL_MACHINE, clsidHklm.c_str());
     RegDeleteSubTree(HKEY_CURRENT_USER, clsidHkcu.c_str());
     RegDeleteSubTree(HKEY_CLASSES_ROOT, clsidHkcr.c_str());

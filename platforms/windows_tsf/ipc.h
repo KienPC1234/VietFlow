@@ -45,13 +45,16 @@ public:
 
 private:
     void EnsureMaps();
+    TsfSharedConfig ReadStandaloneConfigFallback();
     HANDLE m_hMapping = nullptr;
     HANDLE m_hFocus = nullptr;
     const TsfSharedConfig* m_pView = nullptr;
     TsfFocusState* m_pFocus = nullptr;
     TsfSharedConfig m_cached = {};
+    TsfSharedConfig m_standaloneCached = {};
+    ULONGLONG m_lastStandaloneReadTick = 0;
     bool m_focusRequested = false;
+    bool m_isDefaultMapping = false;
     const wchar_t* m_configName = nullptr;
     const wchar_t* m_focusName = nullptr;
 };
-

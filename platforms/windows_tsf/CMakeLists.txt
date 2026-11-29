@@ -30,11 +30,14 @@ add_library(vietflow_tsf SHARED
     dllmain.cpp
     class_factory.cpp
     debug_log.cpp
+    display_attribute.cpp
     edit_session.cpp
     ipc.cpp
     keyboard_layout.cpp
+    langbar_button.cpp
     register.cpp
     tip.cpp
+    vietflow_tsf.rc
     vietflow_tsf.def
 )
 
@@ -47,6 +50,7 @@ target_link_libraries(vietflow_tsf PRIVATE
     "${VIETFLOW_CORE_LIB}"
     advapi32
     ole32
+    oleaut32
     user32
     kernel32
     ws2_32

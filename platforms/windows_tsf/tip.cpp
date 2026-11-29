@@ -6,6 +6,10 @@
 #include "debug_log.h"
 #include "keyboard_layout.h"
 
+extern "C" const GUID CLSID_VietFlowTip;
+extern "C" const GUID GUID_VietFlowProfile;
+extern "C" const GUID GUID_VietFlowDisplayAttr;
+
 // Convert an owned Rust allocation exactly once, including macro expansions
 // that exceed the old 256/512-byte fixed buffers.
 static std::string TakeOwnedUtf8(VfOwnedUtf8& result) {
@@ -52,7 +56,6 @@ static void ExpandClipboardPlaceholder(std::wstring& text) {
     }
 
     if (!ok) {
-        // Remove raw private-use sentinel if clipboard is unavailable/oversized.
         size_t pos = 0;
         while ((pos = text.find(kPlaceholder, pos)) != std::wstring::npos) {
             text.erase(pos, 1);
@@ -72,17 +75,37 @@ static void ExpandClipboardPlaceholder(std::wstring& text) {
     text.swap(expanded);
 }
 
+static bool IsSelectionInsideRange(TfEditCookie ecReadOnly, ITfRange* pSel, ITfRange* pCompRange) {
+    if (!pSel || !pCompRange) return false;
+    LONG cmpStart = 0;
+    LONG cmpEnd = 0;
+    if (FAILED(pSel->CompareStart(ecReadOnly, pCompRange, TF_ANCHOR_START, &cmpStart))) {
+        return true; // Fail open so transient lock constraints never kill live preedit
+    }
+    if (FAILED(pSel->CompareEnd(ecReadOnly, pCompRange, TF_ANCHOR_END, &cmpEnd))) {
+        return true;
+    }
+    return cmpStart >= 0 && cmpEnd <= 0;
+}
+
 CVietFlowTip::CVietFlowTip()
     : m_cRef(1)
     , m_clientId(TF_CLIENTID_NULL)
+    , m_gaDisplayAttribute(TF_INVALID_GUIDATOM)
     , m_pThreadMgr(nullptr)
     , m_pComposition(nullptr)
+    , m_pTextEditContext(nullptr)
+    , m_pLangBarButton(nullptr)
     , m_pEngine(vf_engine_create())
     , m_currentConfig({})
     , m_configInitialized(false)
+    , m_isProfileActive(false)
+    , m_inEditSession(false)
+    , m_lastKeyDownTick(0)
     , m_dwThreadMgrEventSinkCookie(TF_INVALID_COOKIE)
     , m_dwThreadFocusSinkCookie(TF_INVALID_COOKIE)
     , m_dwActiveLanguageProfileNotifySinkCookie(TF_INVALID_COOKIE)
+    , m_dwTextEditSinkCookie(TF_INVALID_COOKIE)
 {
     if (m_pEngine) {
         vf_engine_set_can_rewrite_previous_word(m_pEngine, false);
@@ -93,6 +116,11 @@ CVietFlowTip::CVietFlowTip()
 
 CVietFlowTip::~CVietFlowTip() {
     VF_LOG(L"CVietFlowTip::~CVietFlowTip destroyed");
+    DetachTextEditSink();
+    if (m_pLangBarButton) {
+        m_pLangBarButton->Release();
+        m_pLangBarButton = nullptr;
+    }
     if (m_pEngine) {
         vf_engine_destroy(m_pEngine);
         m_pEngine = nullptr;
@@ -124,12 +152,81 @@ STDMETHODIMP CVietFlowTip::QueryInterface(REFIID riid, void** ppvObj) {
         *ppvObj = static_cast<ITfKeyEventSink*>(this);
     } else if (IsEqualIID(riid, IID_ITfCompositionSink)) {
         *ppvObj = static_cast<ITfCompositionSink*>(this);
+    } else if (IsEqualIID(riid, IID_ITfTextEditSink)) {
+        *ppvObj = static_cast<ITfTextEditSink*>(this);
+    } else if (IsEqualIID(riid, IID_ITfDisplayAttributeProvider)) {
+        *ppvObj = static_cast<ITfDisplayAttributeProvider*>(this);
     } else {
         *ppvObj = nullptr;
         return E_NOINTERFACE;
     }
     AddRef();
     return S_OK;
+}
+
+STDMETHODIMP CVietFlowTip::EnumDisplayAttributeInfo(IEnumTfDisplayAttributeInfo** ppEnum) {
+    if (!ppEnum) return E_INVALIDARG;
+    *ppEnum = new CEnumDisplayAttributeInfo();
+    return (*ppEnum) ? S_OK : E_OUTOFMEMORY;
+}
+
+STDMETHODIMP CVietFlowTip::GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttributeInfo** ppInfo) {
+    if (!ppInfo) return E_INVALIDARG;
+    if (IsEqualGUID(guid, GUID_VietFlowDisplayAttr)) {
+        *ppInfo = new CDisplayAttributeInfo();
+        return (*ppInfo) ? S_OK : E_OUTOFMEMORY;
+    }
+    *ppInfo = nullptr;
+    return E_INVALIDARG;
+}
+
+bool CVietFlowTip::QueryIsOurProfileActive() const {
+    ITfInputProcessorProfileMgr* pProfMgr = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_ITfInputProcessorProfileMgr, reinterpret_cast<void**>(&pProfMgr))) &&
+        pProfMgr) {
+        TF_INPUTPROCESSORPROFILE prof = {};
+        HRESULT hr = pProfMgr->GetActiveProfile(GUID_TFCAT_TIP_KEYBOARD, &prof);
+        pProfMgr->Release();
+        if (SUCCEEDED(hr)) {
+            return prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR &&
+                   IsEqualCLSID(prof.clsid, CLSID_VietFlowTip) &&
+                   IsEqualGUID(prof.guidProfile, GUID_VietFlowProfile);
+        }
+    }
+    return true;
+}
+
+void CVietFlowTip::AttachTextEditSink(ITfContext* pic) {
+    if (pic == m_pTextEditContext) return;
+    DetachTextEditSink();
+    if (!pic) return;
+
+    ITfSource* pSource = nullptr;
+    if (SUCCEEDED(pic->QueryInterface(IID_ITfSource, reinterpret_cast<void**>(&pSource))) && pSource) {
+        if (SUCCEEDED(pSource->AdviseSink(IID_ITfTextEditSink, static_cast<ITfTextEditSink*>(this), &m_dwTextEditSinkCookie))) {
+            m_pTextEditContext = pic;
+            m_pTextEditContext->AddRef();
+        } else {
+            m_dwTextEditSinkCookie = TF_INVALID_COOKIE;
+        }
+        pSource->Release();
+    }
+}
+
+void CVietFlowTip::DetachTextEditSink() {
+    if (m_pTextEditContext) {
+        if (m_dwTextEditSinkCookie != TF_INVALID_COOKIE) {
+            ITfSource* pSource = nullptr;
+            if (SUCCEEDED(m_pTextEditContext->QueryInterface(IID_ITfSource, reinterpret_cast<void**>(&pSource))) && pSource) {
+                pSource->UnadviseSink(m_dwTextEditSinkCookie);
+                pSource->Release();
+            }
+            m_dwTextEditSinkCookie = TF_INVALID_COOKIE;
+        }
+        m_pTextEditContext->Release();
+        m_pTextEditContext = nullptr;
+    }
 }
 
 STDMETHODIMP_(ULONG) CVietFlowTip::AddRef() {
@@ -147,7 +244,16 @@ STDMETHODIMP_(ULONG) CVietFlowTip::Release() {
 STDMETHODIMP CVietFlowTip::Activate(ITfThreadMgr* ptim, TfClientId tid) {
     VF_LOG(L"CVietFlowTip::Activate: ptim=%p, tid=%u", ptim, tid);
     m_clientId = tid;
-    m_configReader.UpdateActiveFocus(true);
+    m_isProfileActive = QueryIsOurProfileActive();
+    m_configReader.UpdateActiveFocus(m_isProfileActive);
+
+    ITfCategoryMgr* pCatMgr = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_ITfCategoryMgr, reinterpret_cast<void**>(&pCatMgr))) &&
+        pCatMgr) {
+        pCatMgr->RegisterGUID(GUID_VietFlowDisplayAttr, &m_gaDisplayAttribute);
+        pCatMgr->Release();
+    }
 
     if (ptim) {
         m_pThreadMgr = ptim;
@@ -155,28 +261,37 @@ STDMETHODIMP CVietFlowTip::Activate(ITfThreadMgr* ptim, TfClientId tid) {
 
         ITfSource* pSource = nullptr;
         if (SUCCEEDED(ptim->QueryInterface(IID_ITfSource, (void**)&pSource)) && pSource) {
-            HRESULT hrSink = pSource->AdviseSink(IID_ITfThreadMgrEventSink, static_cast<ITfThreadMgrEventSink*>(this), &m_dwThreadMgrEventSinkCookie);
-            VF_LOG(L"AdviseSink(ITfThreadMgrEventSink) hr=0x%08X, cookie=%u", hrSink, m_dwThreadMgrEventSinkCookie);
-
-            hrSink = pSource->AdviseSink(IID_ITfThreadFocusSink, static_cast<ITfThreadFocusSink*>(this), &m_dwThreadFocusSinkCookie);
-            VF_LOG(L"AdviseSink(ITfThreadFocusSink) hr=0x%08X, cookie=%u", hrSink, m_dwThreadFocusSinkCookie);
-
-            hrSink = pSource->AdviseSink(IID_ITfActiveLanguageProfileNotifySink, static_cast<ITfActiveLanguageProfileNotifySink*>(this), &m_dwActiveLanguageProfileNotifySinkCookie);
-            VF_LOG(L"AdviseSink(ITfActiveLanguageProfileNotifySink) hr=0x%08X, cookie=%u", hrSink, m_dwActiveLanguageProfileNotifySinkCookie);
-
+            pSource->AdviseSink(IID_ITfThreadMgrEventSink, static_cast<ITfThreadMgrEventSink*>(this), &m_dwThreadMgrEventSinkCookie);
+            pSource->AdviseSink(IID_ITfThreadFocusSink, static_cast<ITfThreadFocusSink*>(this), &m_dwThreadFocusSinkCookie);
+            pSource->AdviseSink(IID_ITfActiveLanguageProfileNotifySink, static_cast<ITfActiveLanguageProfileNotifySink*>(this), &m_dwActiveLanguageProfileNotifySinkCookie);
             pSource->Release();
-        } else {
-            VF_LOG(L"Failed to query ITfSource from ptim");
         }
 
         ITfKeystrokeMgr* pKeystrokeMgr = nullptr;
         if (SUCCEEDED(ptim->QueryInterface(IID_ITfKeystrokeMgr, (void**)&pKeystrokeMgr)) && pKeystrokeMgr) {
-            HRESULT hr = pKeystrokeMgr->AdviseKeyEventSink(tid, static_cast<ITfKeyEventSink*>(this), TRUE);
-            (void)hr;
-            VF_LOG(L"AdviseKeyEventSink result: 0x%08X", hr);
+            pKeystrokeMgr->AdviseKeyEventSink(tid, static_cast<ITfKeyEventSink*>(this), TRUE);
             pKeystrokeMgr->Release();
-        } else {
-            VF_LOG(L"Failed to query ITfKeystrokeMgr from ptim");
+        }
+
+        ITfDocumentMgr* pDocMgrFocus = nullptr;
+        if (SUCCEEDED(ptim->GetFocus(&pDocMgrFocus)) && pDocMgrFocus) {
+            ITfContext* pTopCtx = nullptr;
+            if (SUCCEEDED(pDocMgrFocus->GetTop(&pTopCtx)) && pTopCtx) {
+                AttachTextEditSink(pTopCtx);
+                pTopCtx->Release();
+            }
+            pDocMgrFocus->Release();
+        }
+
+        ITfLangBarItemMgr* pLangBarMgr = nullptr;
+        if (SUCCEEDED(ptim->QueryInterface(IID_ITfLangBarItemMgr, reinterpret_cast<void**>(&pLangBarMgr))) && pLangBarMgr) {
+            if (!m_pLangBarButton) {
+                m_pLangBarButton = new CLangBarItemButton();
+            }
+            if (m_pLangBarButton) {
+                pLangBarMgr->AddItem(m_pLangBarButton);
+            }
+            pLangBarMgr->Release();
         }
     }
     SyncConfig();
@@ -185,9 +300,21 @@ STDMETHODIMP CVietFlowTip::Activate(ITfThreadMgr* ptim, TfClientId tid) {
 
 STDMETHODIMP CVietFlowTip::Deactivate() {
     VF_LOG(L"CVietFlowTip::Deactivate: tid=%u", m_clientId);
+    m_isProfileActive = false;
     m_configReader.UpdateActiveFocus(false);
+    DetachTextEditSink();
 
     if (m_pThreadMgr) {
+        if (m_pLangBarButton) {
+            ITfLangBarItemMgr* pLangBarMgr = nullptr;
+            if (SUCCEEDED(m_pThreadMgr->QueryInterface(IID_ITfLangBarItemMgr, reinterpret_cast<void**>(&pLangBarMgr))) && pLangBarMgr) {
+                pLangBarMgr->RemoveItem(m_pLangBarButton);
+                pLangBarMgr->Release();
+            }
+            m_pLangBarButton->Release();
+            m_pLangBarButton = nullptr;
+        }
+
         ITfKeystrokeMgr* pKeystrokeMgr = nullptr;
         if (SUCCEEDED(m_pThreadMgr->QueryInterface(IID_ITfKeystrokeMgr, (void**)&pKeystrokeMgr)) && pKeystrokeMgr) {
             pKeystrokeMgr->UnadviseKeyEventSink(m_clientId);
@@ -235,21 +362,32 @@ STDMETHODIMP CVietFlowTip::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD 
 }
 
 STDMETHODIMP CVietFlowTip::OnInitDocumentMgr(ITfDocumentMgr* pdim) {
-    (void)pdim;
-    VF_LOG(L"CVietFlowTip::OnInitDocumentMgr: pdim=%p", pdim);
+    if (pdim) {
+        ITfContext* pTopCtx = nullptr;
+        if (SUCCEEDED(pdim->GetTop(&pTopCtx)) && pTopCtx) {
+            AttachTextEditSink(pTopCtx);
+            pTopCtx->Release();
+        }
+    }
     return S_OK;
 }
 
 STDMETHODIMP CVietFlowTip::OnUninitDocumentMgr(ITfDocumentMgr* pdim) {
     (void)pdim;
-    VF_LOG(L"CVietFlowTip::OnUninitDocumentMgr: pdim=%p", pdim);
     return S_OK;
 }
 
 STDMETHODIMP CVietFlowTip::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* pdimPrevFocus) {
-    (void)pdimFocus;
     (void)pdimPrevFocus;
-    VF_LOG(L"CVietFlowTip::OnSetFocus(ITfDocumentMgr): focus=%p, prev=%p", pdimFocus, pdimPrevFocus);
+    if (pdimFocus) {
+        ITfContext* pTopCtx = nullptr;
+        if (SUCCEEDED(pdimFocus->GetTop(&pTopCtx)) && pTopCtx) {
+            AttachTextEditSink(pTopCtx);
+            pTopCtx->Release();
+        }
+    } else {
+        DetachTextEditSink();
+    }
     if (m_pEngine) {
         vf_engine_reset(m_pEngine);
     }
@@ -261,25 +399,26 @@ STDMETHODIMP CVietFlowTip::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr*
 }
 
 STDMETHODIMP CVietFlowTip::OnPushContext(ITfContext* pic) {
-    (void)pic;
-    VF_LOG(L"CVietFlowTip::OnPushContext: pic=%p", pic);
+    if (pic) {
+        AttachTextEditSink(pic);
+    }
     return S_OK;
 }
 
 STDMETHODIMP CVietFlowTip::OnPopContext(ITfContext* pic) {
-    (void)pic;
-    VF_LOG(L"CVietFlowTip::OnPopContext: pic=%p", pic);
+    if (pic && pic == m_pTextEditContext) {
+        DetachTextEditSink();
+    }
     return S_OK;
 }
 
 STDMETHODIMP CVietFlowTip::OnSetThreadFocus() {
-    VF_LOG(L"CVietFlowTip::OnSetThreadFocus");
-    m_configReader.UpdateActiveFocus(true);
+    m_isProfileActive = QueryIsOurProfileActive();
+    m_configReader.UpdateActiveFocus(m_isProfileActive);
     return S_OK;
 }
 
 STDMETHODIMP CVietFlowTip::OnKillThreadFocus() {
-    VF_LOG(L"CVietFlowTip::OnKillThreadFocus");
     if (m_pEngine) {
         vf_engine_reset(m_pEngine);
     }
@@ -292,15 +431,33 @@ STDMETHODIMP CVietFlowTip::OnKillThreadFocus() {
 }
 
 STDMETHODIMP CVietFlowTip::OnActivated(REFCLSID clsid, REFGUID guidProfile, BOOL fActivated) {
-    (void)clsid;
-    (void)guidProfile;
-    (void)fActivated;
     VF_LOG(L"CVietFlowTip::OnActivated: fActivated=%d", fActivated);
+    if (IsEqualCLSID(clsid, CLSID_VietFlowTip) && IsEqualGUID(guidProfile, GUID_VietFlowProfile)) {
+        m_isProfileActive = (fActivated != FALSE);
+    } else if (fActivated != FALSE) {
+        // Another keyboard layout (e.g. ENG US Keyboard) or TIP became active
+        m_isProfileActive = false;
+    }
+
+    if (!m_isProfileActive) {
+        if (m_pComposition && m_pTextEditContext) {
+            EndComposition(m_pTextEditContext);
+        } else if (m_pComposition) {
+            m_pComposition->Release();
+            m_pComposition = nullptr;
+        }
+        if (m_pEngine) {
+            vf_engine_reset(m_pEngine);
+        }
+        m_configReader.UpdateActiveFocus(false);
+    } else {
+        m_configReader.UpdateActiveFocus(true);
+        SyncConfig();
+    }
     return S_OK;
 }
 
 STDMETHODIMP CVietFlowTip::OnSetFocus(BOOL fForeground) {
-    VF_LOG(L"CVietFlowTip::OnSetFocus: fForeground=%d", fForeground);
     if (m_pEngine) {
         vf_engine_reset(m_pEngine);
     }
@@ -308,14 +465,27 @@ STDMETHODIMP CVietFlowTip::OnSetFocus(BOOL fForeground) {
         m_pComposition->Release();
         m_pComposition = nullptr;
     }
-    m_configReader.UpdateActiveFocus(fForeground != FALSE);
+    if (fForeground) {
+        m_isProfileActive = QueryIsOurProfileActive();
+    }
+    m_configReader.UpdateActiveFocus(fForeground != FALSE && m_isProfileActive);
     return S_OK;
 }
 
 STDMETHODIMP CVietFlowTip::OnCompositionTerminated(TfEditCookie ecWrite, ITfComposition* pComposition) {
-    (void)ecWrite;
-    (void)pComposition;
     VF_LOG(L"CVietFlowTip::OnCompositionTerminated");
+    ITfComposition* target = pComposition ? pComposition : m_pComposition;
+    if (target && m_pTextEditContext) {
+        ITfRange* pRange = nullptr;
+        if (SUCCEEDED(target->GetRange(&pRange)) && pRange) {
+            ITfProperty* pProp = nullptr;
+            if (SUCCEEDED(m_pTextEditContext->GetProperty(GUID_PROP_ATTRIBUTE, &pProp)) && pProp) {
+                pProp->Clear(ecWrite, pRange);
+                pProp->Release();
+            }
+            pRange->Release();
+        }
+    }
     if (m_pComposition) {
         m_pComposition->Release();
         m_pComposition = nullptr;
@@ -324,6 +494,60 @@ STDMETHODIMP CVietFlowTip::OnCompositionTerminated(TfEditCookie ecWrite, ITfComp
         vf_engine_reset(m_pEngine);
     }
     m_configReader.UpdateActiveKeystroke(false);
+    return S_OK;
+}
+
+STDMETHODIMP CVietFlowTip::OnEndEdit(ITfContext* pic, TfEditCookie ecReadOnly, ITfEditRecord* pEditRecord) {
+    if (m_inEditSession || !m_isProfileActive || !pic || !pEditRecord) {
+        return S_OK;
+    }
+
+    BOOL fSelChanged = FALSE;
+    if (FAILED(pEditRecord->GetSelectionStatus(&fSelChanged)) || !fSelChanged) {
+        return S_OK;
+    }
+
+    if (m_pComposition) {
+        // Verify whether the caret actually left our composition range.
+        // Async TSF hosts (Chromium/Edge/WinUI) echo a selection update right after
+        // StartComposition/SetText; as long as selection stays within pCompRange, keep composing.
+        TF_SELECTION sel = {};
+        ULONG fetched = 0;
+        bool stillInside = true;
+        if (SUCCEEDED(pic->GetSelection(ecReadOnly, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) &&
+            fetched > 0 && sel.range) {
+            ITfRange* pCompRange = nullptr;
+            if (SUCCEEDED(m_pComposition->GetRange(&pCompRange)) && pCompRange) {
+                stillInside = IsSelectionInsideRange(ecReadOnly, sel.range, pCompRange);
+                pCompRange->Release();
+            }
+            sel.range->Release();
+        }
+        if (stillInside) {
+            return S_OK;
+        }
+
+        // Caret jumped outside composition (e.g. mouse click or VOZ forum smiley insertion):
+        // finalize composition cleanly (clearing underline) and reset engine.
+        HRESULT hrSession = S_OK;
+        CEditSession* pSession = new CEditSession(
+            pic, this, &m_pComposition, L"", EditAction::EndComposition,
+            m_gaDisplayAttribute, &m_inEditSession);
+        pic->RequestEditSession(m_clientId, pSession, TF_ES_READWRITE | TF_ES_ASYNCDONTCARE, &hrSession);
+        pSession->Release();
+        if (m_pEngine) {
+            vf_engine_reset(m_pEngine);
+        }
+        m_configReader.UpdateActiveKeystroke(false);
+        return S_OK;
+    }
+
+    // No active composition: reset line word-history only when selection moved without
+    // a recent keystroke (e.g. clicking a VOZ smiley icon or repositioning caret by mouse).
+    const ULONGLONG elapsed = GetTickCount64() - m_lastKeyDownTick;
+    if (elapsed > 140 && m_pEngine) {
+        vf_engine_reset(m_pEngine);
+    }
     return S_OK;
 }
 
@@ -336,6 +560,13 @@ void CVietFlowTip::RequestEditSession(ITfContext* pContext, ITfEditSession* pSes
         (void)hrAsync;
         VF_LOG(L"RequestEditSession async fallback: 0x%08X (session hr: 0x%08X)", hrAsync, hrSession);
     }
+}
+
+bool CVietFlowTip::RequestEditSessionSync(ITfContext* pContext, ITfEditSession* pSession) {
+    if (!pContext || !pSession) return false;
+    HRESULT hrSession = E_FAIL;
+    HRESULT hr = pContext->RequestEditSession(m_clientId, pSession, TF_ES_READWRITE | TF_ES_SYNC, &hrSession);
+    return SUCCEEDED(hr) && hr != TF_S_ASYNC && SUCCEEDED(hrSession);
 }
 
 void CVietFlowTip::SyncConfig() {
@@ -372,17 +603,21 @@ void CVietFlowTip::SyncConfig() {
 
 void CVietFlowTip::ClearAndEndComposition(ITfContext* pContext) {
     VF_LOG(L"ClearAndEndComposition");
-    CEditSession* pSession = new CEditSession(pContext, this, &m_pComposition, L"", EditAction::ClearAndEndComposition);
+    CEditSession* pSession = new CEditSession(
+        pContext, this, &m_pComposition, L"", EditAction::ClearAndEndComposition,
+        m_gaDisplayAttribute, &m_inEditSession);
     RequestEditSession(pContext, pSession);
     pSession->Release();
     if (m_pEngine) {
-        vf_engine_reset(m_pEngine);
+        vf_engine_reset_word(m_pEngine);
     }
 }
 
 void CVietFlowTip::EndComposition(ITfContext* pContext) {
     VF_LOG(L"EndComposition");
-    CEditSession* pSession = new CEditSession(pContext, this, &m_pComposition, L"", EditAction::EndComposition);
+    CEditSession* pSession = new CEditSession(
+        pContext, this, &m_pComposition, L"", EditAction::EndComposition,
+        m_gaDisplayAttribute, &m_inEditSession);
     RequestEditSession(pContext, pSession);
     pSession->Release();
     if (m_pEngine) {
@@ -390,20 +625,26 @@ void CVietFlowTip::EndComposition(ITfContext* pContext) {
     }
 }
 
-void CVietFlowTip::ReplaceAndEndComposition(ITfContext* pContext, const std::wstring& text) {
+void CVietFlowTip::ReplaceAndEndComposition(ITfContext* pContext, const std::wstring& text, bool resetLineHistory) {
     VF_LOG(L"ReplaceAndEndComposition text='%s'", text.c_str());
-    CEditSession* pSession = new CEditSession(pContext, this, &m_pComposition, text, EditAction::ReplaceAndEndComposition);
+    CEditSession* pSession = new CEditSession(
+        pContext, this, &m_pComposition, text, EditAction::ReplaceAndEndComposition,
+        m_gaDisplayAttribute, &m_inEditSession);
     RequestEditSession(pContext, pSession);
     pSession->Release();
     if (m_pEngine) {
-        vf_engine_reset(m_pEngine);
+        if (resetLineHistory) {
+            vf_engine_reset(m_pEngine);
+        } else {
+            vf_engine_reset_word(m_pEngine);
+        }
     }
 }
 
 void CVietFlowTip::FinishCompositionWithBreak(ITfContext* pContext, wchar_t breakChar) {
     VfOwnedUtf8 output = {};
     if (!vf_engine_finish_on_break_owned(
-            m_pEngine, breakChar ? static_cast<uint32_t>(breakChar) : ' ', &output)) {
+            m_pEngine, breakChar ? static_cast<uint32_t>(breakChar) : '\n', &output)) {
         VF_LOG(L"FinishCompositionWithBreak: engine failed to return owned UTF-8");
         return;
     }
@@ -417,10 +658,44 @@ void CVietFlowTip::FinishCompositionWithBreak(ITfContext* pContext, wchar_t brea
 
     VF_LOG(L"FinishCompositionWithBreak break='%c', finalized text='%s'", breakChar ? breakChar : L' ', text.c_str());
     if (!text.empty()) {
-        ReplaceAndEndComposition(pContext, text);
+        ReplaceAndEndComposition(pContext, text, breakChar == 0);
     } else {
         EndComposition(pContext);
     }
+}
+
+bool CVietFlowTip::FinishCompositionWithForwardedSpace(ITfContext* pContext) {
+    VfOwnedUtf8 output = {};
+    if (!vf_engine_finish_on_break_owned(m_pEngine, ' ', &output)) {
+        return false;
+    }
+    std::string utf8Word = TakeOwnedUtf8(output);
+    std::wstring text = Utf8ToWide(utf8Word);
+    ExpandClipboardPlaceholder(text);
+
+    // Commit only the finalized word synchronously (clearing composition underline),
+    // then let Windows forward native VK_SPACE so web rich-text editors (VOZ/Froala)
+    // preserve &nbsp; spacing around inline icons.
+    const EditAction action = text.empty()
+        ? EditAction::ClearAndEndComposition
+        : EditAction::ReplaceAndEndComposition;
+    CEditSession* pSyncSession = new CEditSession(
+        pContext, this, &m_pComposition, text, action, m_gaDisplayAttribute, &m_inEditSession);
+    const bool synced = RequestEditSessionSync(pContext, pSyncSession);
+    pSyncSession->Release();
+
+    if (synced) {
+        return true; // Caller leaves *pfEaten = FALSE so native VK_SPACE runs
+    }
+
+    text.push_back(L' ');
+    HRESULT hrSession = S_OK;
+    CEditSession* pAsyncSession = new CEditSession(
+        pContext, this, &m_pComposition, text, EditAction::ReplaceAndEndComposition,
+        m_gaDisplayAttribute, &m_inEditSession);
+    pContext->RequestEditSession(m_clientId, pAsyncSession, TF_ES_READWRITE | TF_ES_ASYNCDONTCARE, &hrSession);
+    pAsyncSession->Release();
+    return false;
 }
 
 bool CVietFlowTip::IsModifierPressed() {
@@ -444,6 +719,8 @@ STDMETHODIMP CVietFlowTip::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM 
     if (!pfEaten) return E_INVALIDARG;
     *pfEaten = FALSE;
 
+    if (!m_isProfileActive) return S_OK;
+
     TsfSharedConfig cfg = m_configReader.Get();
     if (cfg.enabled == 0) return S_OK;
 
@@ -451,30 +728,55 @@ STDMETHODIMP CVietFlowTip::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM 
 
     UINT vk = static_cast<UINT>(wParam);
     wchar_t character = VfTsfKeyToAscii(vk, lParam);
-
-    // Navigation keys pass through natively
-    if ((vk >= VK_PRIOR && vk <= VK_DOWN) || vk == VK_DELETE) {
-        return S_OK;
-    }
+    const bool isNav = ((vk >= VK_PRIOR && vk <= VK_DOWN) || vk == VK_DELETE);
 
     bool isComp = VfTsfIsCompositionChar(character, cfg.method);
+    if (isComp && character >= L'0' && character <= L'9' &&
+        m_pComposition == nullptr &&
+        (!m_pEngine || (vf_engine_is_empty(m_pEngine) && !vf_engine_has_word_history(m_pEngine)))) {
+        // Standalone digits cannot begin a Vietnamese word; pass through natively with zero overhead.
+        isComp = false;
+    }
 
     if (m_pComposition != nullptr) {
-        if (vk == VK_TAB || vk == VK_RETURN) {
-            return S_OK; // Commit composition and pass through to host (no swallow)
-        }
-        if (vk == VK_BACK || vk == VK_ESCAPE || vk == VK_SPACE ||
-            isComp || character != 0) {
+        if (isNav || vk == VK_TAB || vk == VK_RETURN || vk == VK_BACK ||
+            vk == VK_ESCAPE || vk == VK_SPACE || isComp || character != 0) {
+            m_lastKeyDownTick = GetTickCount64();
             *pfEaten = TRUE;
-            VF_LOG(L"OnTestKeyDown: vk=0x%02X (%c), inside comp -> pfEaten=TRUE", vk, (vk >= 32 && vk < 127) ? vk : '?');
             return S_OK;
         }
         return S_OK;
     }
 
+    if (isNav || vk == VK_RETURN || vk == VK_TAB || vk == VK_ESCAPE) {
+        if (m_pEngine) {
+            vf_engine_reset(m_pEngine);
+        }
+        return S_OK;
+    }
+
+    if (vk == VK_BACK) {
+        m_lastKeyDownTick = GetTickCount64();
+        if (m_pEngine && (!vf_engine_is_empty(m_pEngine) || vf_engine_has_word_history(m_pEngine))) {
+            *pfEaten = TRUE;
+        }
+        return S_OK;
+    }
+
+    if (vk == VK_SPACE) {
+        m_lastKeyDownTick = GetTickCount64();
+        if (m_pEngine && vf_engine_has_word_history(m_pEngine)) {
+            vf_engine_notify_external_break(m_pEngine, ' ');
+        }
+        return S_OK;
+    }
+
     if (isComp) {
+        m_lastKeyDownTick = GetTickCount64();
         *pfEaten = TRUE;
-        VF_LOG(L"OnTestKeyDown: vk=0x%02X (%c), start comp -> pfEaten=TRUE", vk, (vk >= 32 && vk < 127) ? vk : '?');
+    } else if (character != 0 && m_pEngine && vf_engine_has_word_history(m_pEngine)) {
+        m_lastKeyDownTick = GetTickCount64();
+        vf_engine_notify_external_break(m_pEngine, static_cast<uint32_t>(character));
     }
     return S_OK;
 }
@@ -482,6 +784,15 @@ STDMETHODIMP CVietFlowTip::OnTestKeyDown(ITfContext* pic, WPARAM wParam, LPARAM 
 STDMETHODIMP CVietFlowTip::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     if (!pfEaten) return E_INVALIDARG;
     *pfEaten = FALSE;
+
+    if (!m_isProfileActive) {
+        if (m_pComposition && pic) {
+            EndComposition(pic);
+        }
+        return S_OK;
+    }
+
+    m_lastKeyDownTick = GetTickCount64();
 
     TsfSharedConfig cfg = m_configReader.Get();
     if (cfg.enabled == 0) {
@@ -492,10 +803,13 @@ STDMETHODIMP CVietFlowTip::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
     }
 
     if (!pic) return S_OK;
+    AttachTextEditSink(pic);
 
     if (IsModifierPressed()) {
         if (m_pComposition) {
             EndComposition(pic);
+        } else if (m_pEngine) {
+            vf_engine_reset(m_pEngine);
         }
         return S_OK;
     }
@@ -505,33 +819,35 @@ STDMETHODIMP CVietFlowTip::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
     UINT vk = static_cast<UINT>(wParam);
     wchar_t character = VfTsfKeyToAscii(vk, lParam);
 
-    // Navigation keys (Arrows, Home, End, PgUp, PgDn, Delete) commit active composition cleanly and pass through
+    // Navigation keys commit active composition cleanly and pass through
     if ((vk >= VK_PRIOR && vk <= VK_DOWN) || vk == VK_DELETE) {
         if (m_pComposition) {
-            VF_LOG(L"OnKeyDown NAVIGATION key (0x%02X) while composing, committing", vk);
             FinishCompositionWithBreak(pic, 0);
             m_configReader.UpdateActiveKeystroke(false);
+        } else if (m_pEngine) {
+            vf_engine_reset(m_pEngine);
         }
+        *pfEaten = FALSE;
         return S_OK;
     }
 
-    // 1. Backspace in active composition
+    // 1. Backspace in active composition or across recent committed space
     if (vk == VK_BACK) {
         if (m_pComposition) {
             VfOwnedUtf8 output = {};
             if (!vf_engine_process_backspace_owned(m_pEngine, &output)) {
-                VF_LOG(L"OnKeyDown BACKSPACE: engine failed to return owned UTF-8");
                 return S_OK;
             }
             std::string utf8Str = TakeOwnedUtf8(output);
             std::wstring word = Utf8ToWide(utf8Str);
-            VF_LOG(L"OnKeyDown BACKSPACE: remaining preedit='%s'", word.c_str());
 
             if (word.empty()) {
                 ClearAndEndComposition(pic);
                 m_configReader.UpdateActiveKeystroke(false);
             } else {
-                CEditSession* pSession = new CEditSession(pic, this, &m_pComposition, word, EditAction::StartOrUpdate);
+                CEditSession* pSession = new CEditSession(
+                    pic, this, &m_pComposition, word, EditAction::StartOrUpdate,
+                    m_gaDisplayAttribute, &m_inEditSession);
                 RequestEditSession(pic, pSession);
                 pSession->Release();
                 m_configReader.UpdateActiveKeystroke(true);
@@ -539,13 +855,36 @@ STDMETHODIMP CVietFlowTip::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             *pfEaten = TRUE;
             return S_OK;
         }
+
+        if (m_pEngine) {
+            VfOwnedUtf8 expectedRaw = {};
+            VfOwnedUtf8 updatedRaw = {};
+            const uint8_t rewrite = vf_engine_notify_external_backspace_owned(
+                m_pEngine, &expectedRaw, &updatedRaw);
+            const std::wstring expectedBefore = Utf8ToWide(TakeOwnedUtf8(expectedRaw));
+            const std::wstring updatedAfter = Utf8ToWide(TakeOwnedUtf8(updatedRaw));
+            if (rewrite != 0 && !expectedBefore.empty()) {
+                CEditSession* pSession = new CEditSession(
+                    pic, this, &m_pComposition, updatedAfter, EditAction::ReopenAndUpdate,
+                    m_gaDisplayAttribute, &m_inEditSession, expectedBefore);
+                RequestEditSession(pic, pSession);
+                const bool mismatch = pSession->ReopenMismatched();
+                pSession->Release();
+                if (!mismatch) {
+                    m_configReader.UpdateActiveKeystroke(!updatedAfter.empty());
+                    *pfEaten = TRUE;
+                    return S_OK;
+                }
+                vf_engine_reset(m_pEngine);
+            }
+        }
+        *pfEaten = FALSE;
         return S_OK;
     }
 
     // 2. Escape cancels composition
     if (vk == VK_ESCAPE) {
         if (m_pComposition) {
-            VF_LOG(L"OnKeyDown ESCAPE");
             EndComposition(pic);
             m_configReader.UpdateActiveKeystroke(false);
             *pfEaten = TRUE;
@@ -554,13 +893,12 @@ STDMETHODIMP CVietFlowTip::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         return S_OK;
     }
 
-    // 3. Space commits with space and eats key so host control cannot wipe selection
+    // 3. Space commits finalized word and forwards native VK_SPACE when synchronous
     if (vk == VK_SPACE) {
         if (m_pComposition) {
-            VF_LOG(L"OnKeyDown SPACE");
-            FinishCompositionWithBreak(pic, L' ');
+            const bool forwarded = FinishCompositionWithForwardedSpace(pic);
             m_configReader.UpdateActiveKeystroke(false);
-            *pfEaten = TRUE;
+            *pfEaten = forwarded ? FALSE : TRUE;
             return S_OK;
         }
         return S_OK;
@@ -569,7 +907,6 @@ STDMETHODIMP CVietFlowTip::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
     // 4. Return commits cleanly without break char and passes through to host (*pfEaten = FALSE)
     if (vk == VK_RETURN) {
         if (m_pComposition) {
-            VF_LOG(L"OnKeyDown RETURN (commit and pass-through)");
             FinishCompositionWithBreak(pic, 0);
             m_configReader.UpdateActiveKeystroke(false);
             *pfEaten = FALSE;
@@ -581,7 +918,6 @@ STDMETHODIMP CVietFlowTip::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
     // 5. Tab commits and passes through (*pfEaten = FALSE) for control navigation
     if (vk == VK_TAB) {
         if (m_pComposition) {
-            VF_LOG(L"OnKeyDown TAB");
             FinishCompositionWithBreak(pic, 0);
             m_configReader.UpdateActiveKeystroke(false);
             *pfEaten = FALSE;
@@ -597,13 +933,55 @@ STDMETHODIMP CVietFlowTip::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         wchar_t ch = character;
         if (ch == 0) return S_OK;
 
+        std::wstring reopenedPrefix;
+        if (m_pComposition == nullptr && m_pEngine) {
+            VfOwnedUtf8 reopenedRaw = {};
+            if (vf_engine_take_reopened_preedit_owned(m_pEngine, &reopenedRaw)) {
+                reopenedPrefix = Utf8ToWide(TakeOwnedUtf8(reopenedRaw));
+            }
+        }
+
         VfOwnedUtf8 imeOutput = {};
-        const uint8_t action = vf_engine_process_ime_key_owned(
+        uint8_t action = vf_engine_process_ime_key_owned(
             m_pEngine, static_cast<uint32_t>(ch), GetTickCount64(), &imeOutput);
         std::string utf8Word = TakeOwnedUtf8(imeOutput);
         std::wstring word = Utf8ToWide(utf8Word);
 
-        VF_LOG(L"OnKeyDown COMP: ch='%c', action=%u, text='%s'", ch, static_cast<unsigned>(action), word.c_str());
+        if (!reopenedPrefix.empty() && m_pComposition == nullptr && action != VF_IME_PASSTHROUGH) {
+            if (action == VF_IME_COMMIT_CONSUME || action == VF_IME_COMMIT_FORWARD) {
+                ExpandClipboardPlaceholder(word);
+                CEditSession* pSession = new CEditSession(
+                    pic, this, &m_pComposition, word, EditAction::ReopenAndCommit,
+                    m_gaDisplayAttribute, &m_inEditSession, reopenedPrefix);
+                RequestEditSession(pic, pSession);
+                const bool mismatch = pSession->ReopenMismatched();
+                pSession->Release();
+                if (!mismatch) {
+                    m_configReader.UpdateActiveKeystroke(false);
+                    *pfEaten = (action == VF_IME_COMMIT_CONSUME) ? TRUE : FALSE;
+                    return S_OK;
+                }
+            } else {
+                CEditSession* pSession = new CEditSession(
+                    pic, this, &m_pComposition, word, EditAction::ReopenAndUpdate,
+                    m_gaDisplayAttribute, &m_inEditSession, reopenedPrefix);
+                RequestEditSession(pic, pSession);
+                const bool mismatch = pSession->ReopenMismatched();
+                pSession->Release();
+                if (!mismatch) {
+                    m_configReader.UpdateActiveKeystroke(!word.empty());
+                    *pfEaten = TRUE;
+                    return S_OK;
+                }
+            }
+
+            vf_engine_reset(m_pEngine);
+            imeOutput = {};
+            action = vf_engine_process_ime_key_owned(
+                m_pEngine, static_cast<uint32_t>(ch), GetTickCount64(), &imeOutput);
+            utf8Word = TakeOwnedUtf8(imeOutput);
+            word = Utf8ToWide(utf8Word);
+        }
 
         if (action == VF_IME_PASSTHROUGH) {
             return S_OK;
@@ -611,7 +989,7 @@ STDMETHODIMP CVietFlowTip::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         if (action == VF_IME_COMMIT_CONSUME || action == VF_IME_COMMIT_FORWARD) {
             ExpandClipboardPlaceholder(word);
             if (!word.empty()) {
-                ReplaceAndEndComposition(pic, word);
+                ReplaceAndEndComposition(pic, word, false);
             } else {
                 EndComposition(pic);
             }
@@ -624,7 +1002,9 @@ STDMETHODIMP CVietFlowTip::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
             ClearAndEndComposition(pic);
             m_configReader.UpdateActiveKeystroke(false);
         } else {
-            CEditSession* pSession = new CEditSession(pic, this, &m_pComposition, word, EditAction::StartOrUpdate);
+            CEditSession* pSession = new CEditSession(
+                pic, this, &m_pComposition, word, EditAction::StartOrUpdate,
+                m_gaDisplayAttribute, &m_inEditSession);
             RequestEditSession(pic, pSession);
             pSession->Release();
             m_configReader.UpdateActiveKeystroke(true);
@@ -633,18 +1013,14 @@ STDMETHODIMP CVietFlowTip::OnKeyDown(ITfContext* pic, WPARAM wParam, LPARAM lPar
         return S_OK;
     }
 
-    // 7. Punctuation commits with the actual layout character. Unknown,
-    // dead-key, multi-unit and non-ASCII input commits the current preedit
-    // and passes the original key through to Windows without swallowing it.
+    // 7. Punctuation commits with the actual layout character.
     if (m_pComposition) {
         if (character != 0) {
-            VF_LOG(L"OnKeyDown PUNCTUATION while composing: ch='%c'", character);
             FinishCompositionWithBreak(pic, character);
             m_configReader.UpdateActiveKeystroke(false);
             *pfEaten = TRUE;
             return S_OK;
         }
-        // Modifier presses alone must never commit a live composition.
         if (vk != VK_SHIFT && vk != VK_LSHIFT && vk != VK_RSHIFT &&
             vk != VK_CAPITAL && vk != VK_NUMLOCK && vk != VK_SCROLL) {
             FinishCompositionWithBreak(pic, 0);

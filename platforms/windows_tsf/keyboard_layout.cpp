@@ -29,7 +29,17 @@ wchar_t VfTsfKeyToAscii(UINT vk, LPARAM keyData) {
     BYTE state[256] = {};
     if (!GetKeyboardState(state)) return 0;
     const UINT scan = (static_cast<UINT_PTR>(keyData) >> 16) & 0xFF;
-    return VfTsfKeyToAsciiWithLayout(vk, scan, state, GetKeyboardLayout(0));
+    HKL layout = GetKeyboardLayout(0);
+    // When registered under Vietnamese LANGID 0x042A, always translate physical keys via US QWERTY
+    // so VNI digits 0..9 and Telex keys remain ASCII regardless of Windows' default 042A layout.
+    const UINT_PTR hklBits = reinterpret_cast<UINT_PTR>(layout);
+    if ((hklBits & 0xFFFF) == 0x042A || ((hklBits >> 16) & 0xFFFF) == 0x042A) {
+        static HKL s_usLayout = LoadKeyboardLayoutW(L"00000409", 0x00000080 /* KLF_NOTELLSHELL */);
+        if (s_usLayout) {
+            layout = s_usLayout;
+        }
+    }
+    return VfTsfKeyToAsciiWithLayout(vk, scan, state, layout);
 }
 
 bool VfTsfIsCompositionChar(wchar_t ch, uint32_t method) {

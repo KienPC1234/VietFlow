@@ -3,18 +3,35 @@
 
 #include "edit_session.h"
 #include "debug_log.h"
+#include <oleauto.h>
+#include <vector>
+
+namespace {
+struct ScopedFlag {
+    bool* flag;
+    explicit ScopedFlag(bool* f) : flag(f) { if (flag) *flag = true; }
+    ~ScopedFlag() { if (flag) *flag = false; }
+};
+} // namespace
 
 CEditSession::CEditSession(ITfContext* pContext,
                            ITfCompositionSink* pSink,
                            ITfComposition** ppComposition,
                            const std::wstring& text,
-                           EditAction action)
+                           EditAction action,
+                           TfGuidAtom gaDisplayAttribute,
+                           bool* pInEditSession,
+                           const std::wstring& expectedExisting)
     : m_cRef(1)
     , m_pContext(pContext)
     , m_pSink(pSink)
     , m_ppComposition(ppComposition)
     , m_text(text)
+    , m_expectedExisting(expectedExisting)
     , m_action(action)
+    , m_gaDisplayAttribute(gaDisplayAttribute)
+    , m_pInEditSession(pInEditSession)
+    , m_reopenMismatched(false)
 {
     if (m_pContext) m_pContext->AddRef();
     if (m_pSink) m_pSink->AddRef();
@@ -68,13 +85,125 @@ void CEditSession::SetCaretToEnd(TfEditCookie ec, ITfRange* pRange) {
     }
 }
 
+void CEditSession::ApplyDisplayAttribute(TfEditCookie ec, ITfRange* pRange) {
+    if (!m_pContext || !pRange || m_gaDisplayAttribute == TF_INVALID_GUIDATOM) return;
+    ITfProperty* pProp = nullptr;
+    if (SUCCEEDED(m_pContext->GetProperty(GUID_PROP_ATTRIBUTE, &pProp)) && pProp) {
+        VARIANT var;
+        VariantInit(&var);
+        var.vt = VT_I4;
+        var.lVal = static_cast<LONG>(m_gaDisplayAttribute);
+        pProp->SetValue(ec, pRange, &var);
+        pProp->Release();
+    }
+}
+
+void CEditSession::ClearDisplayAttribute(TfEditCookie ec, ITfRange* pRange) {
+    if (!m_pContext || !pRange) return;
+    ITfProperty* pProp = nullptr;
+    if (SUCCEEDED(m_pContext->GetProperty(GUID_PROP_ATTRIBUTE, &pProp)) && pProp) {
+        pProp->Clear(ec, pRange);
+        pProp->Release();
+    }
+}
+
 STDMETHODIMP CEditSession::DoEditSession(TfEditCookie ec) {
+    ScopedFlag guard(m_pInEditSession);
     VF_LOG(L"DoEditSession: action=%d, text='%s'", static_cast<int>(m_action), m_text.c_str());
+
+    if (m_action == EditAction::ReopenAndUpdate || m_action == EditAction::ReopenAndCommit) {
+        if (!m_pContext || m_expectedExisting.empty()) {
+            m_reopenMismatched = true;
+            return S_OK;
+        }
+        TF_SELECTION sel = {};
+        ULONG fetched = 0;
+        if (FAILED(m_pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) ||
+            fetched == 0 || !sel.range) {
+            m_reopenMismatched = true;
+            return S_OK;
+        }
+        BOOL isEmpty = FALSE;
+        if (FAILED(sel.range->IsEmpty(ec, &isEmpty)) || !isEmpty) {
+            sel.range->Release();
+            m_reopenMismatched = true;
+            return S_OK;
+        }
+
+        ITfRange* pReopenRange = nullptr;
+        const LONG expectedLen = static_cast<LONG>(m_expectedExisting.length());
+        LONG shifted = 0;
+        if (FAILED(sel.range->Clone(&pReopenRange)) || !pReopenRange ||
+            FAILED(pReopenRange->ShiftStart(ec, -expectedLen, &shifted, nullptr)) ||
+            shifted != -expectedLen) {
+            if (pReopenRange) pReopenRange->Release();
+            sel.range->Release();
+            m_reopenMismatched = true;
+            return S_OK;
+        }
+
+        std::vector<wchar_t> buf(static_cast<size_t>(expectedLen) + 1, L'\0');
+        ULONG cchRead = 0;
+        if (FAILED(pReopenRange->GetText(ec, 0, buf.data(), static_cast<ULONG>(expectedLen), &cchRead)) ||
+            cchRead != static_cast<ULONG>(expectedLen) ||
+            m_expectedExisting.compare(0, m_expectedExisting.length(), buf.data(), cchRead) != 0) {
+            pReopenRange->Release();
+            sel.range->Release();
+            m_reopenMismatched = true;
+            return S_OK;
+        }
+
+        if (m_action == EditAction::ReopenAndCommit) {
+            pReopenRange->SetText(ec, 0, m_text.c_str(), static_cast<LONG>(m_text.length()));
+            ClearDisplayAttribute(ec, pReopenRange);
+            SetCaretToEnd(ec, pReopenRange);
+            pReopenRange->Release();
+            sel.range->Release();
+            return S_OK;
+        }
+
+        if (m_text.empty()) {
+            pReopenRange->SetText(ec, 0, nullptr, 0);
+            SetCaretToEnd(ec, pReopenRange);
+            pReopenRange->Release();
+            sel.range->Release();
+            return S_OK;
+        }
+
+        pReopenRange->SetText(ec, 0, m_text.c_str(), static_cast<LONG>(m_text.length()));
+        ITfContextComposition* pCompCtx = nullptr;
+        if (m_ppComposition && SUCCEEDED(m_pContext->QueryInterface(IID_ITfContextComposition, (void**)&pCompCtx)) && pCompCtx) {
+            ITfComposition* pComp = nullptr;
+            if (SUCCEEDED(pCompCtx->StartComposition(ec, pReopenRange, m_pSink, &pComp)) && pComp) {
+                ITfRange* pCompRange = nullptr;
+                if (SUCCEEDED(pComp->GetRange(&pCompRange)) && pCompRange) {
+                    ApplyDisplayAttribute(ec, pCompRange);
+                    SetCaretToEnd(ec, pCompRange);
+                    pCompRange->Release();
+                } else {
+                    ApplyDisplayAttribute(ec, pReopenRange);
+                    SetCaretToEnd(ec, pReopenRange);
+                }
+                if (*m_ppComposition) (*m_ppComposition)->Release();
+                *m_ppComposition = pComp;
+            } else {
+                SetCaretToEnd(ec, pReopenRange);
+            }
+            pCompCtx->Release();
+        } else {
+            SetCaretToEnd(ec, pReopenRange);
+        }
+
+        pReopenRange->Release();
+        sel.range->Release();
+        return S_OK;
+    }
 
     if (m_action == EditAction::EndComposition) {
         if (m_ppComposition && *m_ppComposition) {
             ITfRange* pRange = nullptr;
             if (SUCCEEDED((*m_ppComposition)->GetRange(&pRange)) && pRange) {
+                ClearDisplayAttribute(ec, pRange);
                 (*m_ppComposition)->EndComposition(ec);
                 SetCaretToEnd(ec, pRange);
                 pRange->Release();
@@ -91,6 +220,7 @@ STDMETHODIMP CEditSession::DoEditSession(TfEditCookie ec) {
         if (m_ppComposition && *m_ppComposition) {
             ITfRange* pRange = nullptr;
             if (SUCCEEDED((*m_ppComposition)->GetRange(&pRange)) && pRange) {
+                ClearDisplayAttribute(ec, pRange);
                 pRange->SetText(ec, 0, nullptr, 0);
                 (*m_ppComposition)->EndComposition(ec);
                 SetCaretToEnd(ec, pRange);
@@ -111,6 +241,7 @@ STDMETHODIMP CEditSession::DoEditSession(TfEditCookie ec) {
                 if (!m_text.empty()) {
                     pRange->SetText(ec, 0, m_text.c_str(), static_cast<LONG>(m_text.length()));
                 }
+                ClearDisplayAttribute(ec, pRange);
                 (*m_ppComposition)->EndComposition(ec);
                 SetCaretToEnd(ec, pRange);
                 pRange->Release();
@@ -140,11 +271,13 @@ STDMETHODIMP CEditSession::DoEditSession(TfEditCookie ec) {
     // StartOrUpdate
     if (m_ppComposition) {
         if (*m_ppComposition == nullptr) {
-            // Start composition on current caret selection
+            // Insert initial preedit text into selection range FIRST so StartComposition
+            // wraps a non-empty range across all TSF stores (RichEdit, WinUI, Chromium).
             TF_SELECTION sel = {};
             ULONG fetched = 0;
             if (SUCCEEDED(m_pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) && fetched > 0) {
                 if (sel.range) {
+                    sel.range->SetText(ec, 0, m_text.c_str(), static_cast<LONG>(m_text.length()));
                     ITfContextComposition* pCompCtx = nullptr;
                     if (SUCCEEDED(m_pContext->QueryInterface(IID_ITfContextComposition, (void**)&pCompCtx)) && pCompCtx) {
                         ITfComposition* pComp = nullptr;
@@ -153,20 +286,20 @@ STDMETHODIMP CEditSession::DoEditSession(TfEditCookie ec) {
                         if (SUCCEEDED(hrComp) && pComp) {
                             ITfRange* pCompRange = nullptr;
                             if (SUCCEEDED(pComp->GetRange(&pCompRange)) && pCompRange) {
-                                pCompRange->SetText(ec, 0, m_text.c_str(), static_cast<LONG>(m_text.length()));
+                                ApplyDisplayAttribute(ec, pCompRange);
                                 SetCaretToEnd(ec, pCompRange);
                                 pCompRange->Release();
                             } else {
-                                sel.range->SetText(ec, 0, m_text.c_str(), static_cast<LONG>(m_text.length()));
+                                ApplyDisplayAttribute(ec, sel.range);
                                 SetCaretToEnd(ec, sel.range);
                             }
                             *m_ppComposition = pComp; // Take ownership
                         } else {
-                            // Direct insertion fallback if composition rejected
-                            sel.range->SetText(ec, 0, m_text.c_str(), static_cast<LONG>(m_text.length()));
                             SetCaretToEnd(ec, sel.range);
                         }
                         pCompCtx->Release();
+                    } else {
+                        SetCaretToEnd(ec, sel.range);
                     }
                     sel.range->Release();
                 }
@@ -174,10 +307,12 @@ STDMETHODIMP CEditSession::DoEditSession(TfEditCookie ec) {
                 VF_LOG(L"GetSelection returned fetched=%u", fetched);
             }
         } else {
-            // Update existing composition
+            // Update existing composition and ensure end anchor tracks expanded text
             ITfRange* pRange = nullptr;
             if (SUCCEEDED((*m_ppComposition)->GetRange(&pRange)) && pRange) {
                 pRange->SetText(ec, 0, m_text.c_str(), static_cast<LONG>(m_text.length()));
+                (*m_ppComposition)->ShiftEnd(ec, pRange);
+                ApplyDisplayAttribute(ec, pRange);
                 SetCaretToEnd(ec, pRange);
                 pRange->Release();
             } else {
@@ -189,20 +324,23 @@ STDMETHODIMP CEditSession::DoEditSession(TfEditCookie ec) {
                 ULONG fetched = 0;
                 if (SUCCEEDED(m_pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) && fetched > 0) {
                     if (sel.range) {
+                        sel.range->SetText(ec, 0, m_text.c_str(), static_cast<LONG>(m_text.length()));
                         ITfContextComposition* pCompCtx = nullptr;
                         if (SUCCEEDED(m_pContext->QueryInterface(IID_ITfContextComposition, (void**)&pCompCtx)) && pCompCtx) {
                             ITfComposition* pComp = nullptr;
                             if (SUCCEEDED(pCompCtx->StartComposition(ec, sel.range, m_pSink, &pComp)) && pComp) {
                                 ITfRange* pCompRange = nullptr;
                                 if (SUCCEEDED(pComp->GetRange(&pCompRange)) && pCompRange) {
-                                    pCompRange->SetText(ec, 0, m_text.c_str(), static_cast<LONG>(m_text.length()));
+                                    ApplyDisplayAttribute(ec, pCompRange);
                                     SetCaretToEnd(ec, pCompRange);
                                     pCompRange->Release();
                                 } else {
-                                    sel.range->SetText(ec, 0, m_text.c_str(), static_cast<LONG>(m_text.length()));
+                                    ApplyDisplayAttribute(ec, sel.range);
                                     SetCaretToEnd(ec, sel.range);
                                 }
                                 *m_ppComposition = pComp;
+                            } else {
+                                SetCaretToEnd(ec, sel.range);
                             }
                             pCompCtx->Release();
                         }
@@ -215,4 +353,3 @@ STDMETHODIMP CEditSession::DoEditSession(TfEditCookie ec) {
 
     return S_OK;
 }
-

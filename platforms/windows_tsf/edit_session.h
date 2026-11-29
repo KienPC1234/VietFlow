@@ -14,7 +14,9 @@ enum class EditAction {
     StartOrUpdate,
     ReplaceAndEndComposition,
     ClearAndEndComposition,
-    EndComposition
+    EndComposition,
+    ReopenAndUpdate,
+    ReopenAndCommit
 };
 
 class CEditSession : public ITfEditSession {
@@ -23,9 +25,14 @@ public:
                  ITfCompositionSink* pSink,
                  ITfComposition** ppComposition,
                  const std::wstring& text,
-                 EditAction action);
+                 EditAction action,
+                 TfGuidAtom gaDisplayAttribute = TF_INVALID_GUIDATOM,
+                 bool* pInEditSession = nullptr,
+                 const std::wstring& expectedExisting = L"");
 
     virtual ~CEditSession();
+
+    bool ReopenMismatched() const { return m_reopenMismatched; }
 
     // IUnknown
     STDMETHODIMP QueryInterface(REFIID riid, void** ppvObj) override;
@@ -37,12 +44,17 @@ public:
 
 private:
     void SetCaretToEnd(TfEditCookie ec, ITfRange* pRange);
+    void ApplyDisplayAttribute(TfEditCookie ec, ITfRange* pRange);
+    void ClearDisplayAttribute(TfEditCookie ec, ITfRange* pRange);
 
     LONG m_cRef;
     ITfContext* m_pContext;
     ITfCompositionSink* m_pSink;
     ITfComposition** m_ppComposition;
     std::wstring m_text;
+    std::wstring m_expectedExisting;
     EditAction m_action;
+    TfGuidAtom m_gaDisplayAttribute;
+    bool* m_pInEditSession;
+    bool m_reopenMismatched;
 };
-
