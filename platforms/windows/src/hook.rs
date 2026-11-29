@@ -25,6 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 #[allow(clippy::upper_case_acronyms)]
 pub type HWINEVENTHOOK = *mut std::ffi::c_void;
 pub const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+pub const EVENT_OBJECT_FOCUS: u32 = 0x8005;
 pub const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 
 #[allow(clippy::upper_case_acronyms)]
@@ -208,18 +209,27 @@ impl GameDetectionTracker {
         now_ms: u64,
         held_vks: &[bool; 256],
     ) -> bool {
-        let movement_vks = [0x57u16, 0x41, 0x53, 0x44]; // W, A, S, D
-        let is_current_movement = movement_vks.contains(&vk);
-        let is_current_aux = vk == VK_SPACE || vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT;
+        const MOVEMENT_VKS: [u16; 4] = [0x57, 0x41, 0x53, 0x44]; // W, A, S, D
+        let is_current_movement = MOVEMENT_VKS.contains(&vk);
+        let is_current_aux = matches!(
+            vk,
+            VK_SPACE
+                | VK_SHIFT
+                | VK_LSHIFT
+                | VK_RSHIFT
+                | VK_CONTROL
+                | VK_LCONTROL
+                | VK_RCONTROL
+        );
+        let is_repeat = usize::from(vk) < 256 && held_vks[usize::from(vk)];
 
-        // Signal 1: Sustained Movement Chording (Holding a movement key continuously for >= 500ms
-        // while pressing Jump/Sprint or another movement key).
-        // In typing, keys are tapped and released within 30-100ms. A continuous 500ms hold is definitive gaming.
+        // Signal 1a: Sustained Movement Chording (holding a WASD key for >= 250ms
+        // while pressing another movement key or Jump/Sprint/Crouch).
         if is_current_movement || is_current_aux {
-            for &m_vk in &movement_vks {
-                if m_vk != vk && held_vks[m_vk as usize] {
-                    let down_t = self.key_down_time[m_vk as usize];
-                    if down_t > 0 && now_ms.saturating_sub(down_t) >= 500 {
+            for &m_vk in &MOVEMENT_VKS {
+                if m_vk != vk && held_vks[usize::from(m_vk)] {
+                    let down_t = self.key_down_time[usize::from(m_vk)];
+                    if down_t > 0 && now_ms.saturating_sub(down_t) >= 250 {
                         self.reset();
                         return true;
                     }
@@ -227,7 +237,24 @@ impl GameDetectionTracker {
             }
         }
 
-        // Record to sequence ring buffer
+        // Signal 1b: Sustained Single-Key Hold Auto-Repeat (holding W/A/S/D
+        // continuously for >= 350ms until Windows key-repeat fires).
+        if is_current_movement && is_repeat {
+            let down_t = self.key_down_time[usize::from(vk)];
+            if down_t > 0 && now_ms.saturating_sub(down_t) >= 350 {
+                self.reset();
+                return true;
+            }
+            return false;
+        }
+
+        // Ignore non-movement auto-repeat events so holding Space/other keys doesn't
+        // pollute the recent key ring buffer.
+        if is_repeat {
+            return false;
+        }
+
+        // Record fresh key-down to sequence ring buffer
         self.recent_keys[self.index] = vk;
         self.recent_timestamps[self.index] = now_ms;
         self.index = (self.index + 1) % 8;
@@ -254,6 +281,51 @@ impl GameDetectionTracker {
             if arrow_count >= 3 {
                 self.reset();
                 return true;
+            }
+        }
+
+        // Signal 3: Rapid WASD strafing/dodging without long holds:
+        // - 4+ alternating opposite-axis taps (A<->D or W<->S) within 1000ms, OR
+        // - 5+ consecutive WASD taps within 1200ms without a Vietnamese 'dd' prefix.
+        if is_current_movement && self.count >= 4 {
+            let mut wasd_seq = [0u16; 8];
+            let mut seq_len = 0usize;
+            for i in 0..self.count {
+                let idx = (self.index + 8 - 1 - i) % 8;
+                let k = self.recent_keys[idx];
+                let ts = self.recent_timestamps[idx];
+                if now_ms.saturating_sub(ts) > 1200 || !MOVEMENT_VKS.contains(&k) {
+                    break;
+                }
+                wasd_seq[seq_len] = k;
+                seq_len += 1;
+            }
+
+            if seq_len >= 4 {
+                let newest_ts = now_ms;
+                let fourth_ts = self.recent_timestamps[(self.index + 8 - 4) % 8];
+                let within_1s = newest_ts.saturating_sub(fourth_ts) <= 1000;
+                let is_ad_strafe = (wasd_seq[0] == 0x41 && wasd_seq[1] == 0x44
+                    && wasd_seq[2] == 0x41 && wasd_seq[3] == 0x44)
+                    || (wasd_seq[0] == 0x44 && wasd_seq[1] == 0x41
+                        && wasd_seq[2] == 0x44 && wasd_seq[3] == 0x41);
+                let is_ws_strafe = (wasd_seq[0] == 0x57 && wasd_seq[1] == 0x53
+                    && wasd_seq[2] == 0x57 && wasd_seq[3] == 0x53)
+                    || (wasd_seq[0] == 0x53 && wasd_seq[1] == 0x57
+                        && wasd_seq[2] == 0x53 && wasd_seq[3] == 0x57);
+                if within_1s && (is_ad_strafe || is_ws_strafe) {
+                    self.reset();
+                    return true;
+                }
+            }
+
+            if seq_len >= 5 {
+                let has_dd_prefix = (0..seq_len - 1)
+                    .any(|i| wasd_seq[i] == 0x44 && wasd_seq[i + 1] == 0x44);
+                if !has_dd_prefix || seq_len >= 6 {
+                    self.reset();
+                    return true;
+                }
             }
         }
 
@@ -313,6 +385,7 @@ pub struct HookState {
     pub hook_handle: HHOOK,
     pub mouse_hook_handle: HHOOK,
     pub win_event_hook: HWINEVENTHOOK,
+    pub focus_event_hook: HWINEVENTHOOK,
     pub tsf_registered: bool,
     pub held_vks: [bool; 256],
     pub foreground_pid: u32,
@@ -728,6 +801,7 @@ pub unsafe fn check_foreground_change(foreground: HWND) {
     state.english_word_valid = true;
     MOUSE_RESET_NEEDED.store(false, Ordering::Release);
     state.update_override_for_foreground(proc_name.as_deref(), excluded, shell);
+    crate::omnibox::on_foreground_changed(proc_name.as_deref());
 
     state.is_foreground_excluded = excluded;
     if !shell && proc_name.is_some() {
@@ -784,6 +858,8 @@ unsafe extern "system" fn win_event_proc(
 ) {
     if event == EVENT_SYSTEM_FOREGROUND {
         check_foreground_change(hwnd);
+    } else if event == EVENT_OBJECT_FOCUS {
+        crate::omnibox::on_object_focus_event();
     }
 }
 
@@ -907,6 +983,8 @@ pub unsafe fn install_hook(tray_hwnd: HWND, config: AppConfig) {
     // Start the async worker before attaching keyboard hooks so the hook
     // callback never performs thread creation on a large macro.
     crate::inject::prewarm_async_injector();
+    crate::omnibox::prewarm_omnibox_probe();
+    crate::omnibox::on_foreground_changed(initial_proc.as_deref());
     prewarm_notification_sound();
 
     let tsf_registered = crate::tsf::is_tsf_mode_active();
@@ -933,6 +1011,15 @@ pub unsafe fn install_hook(tray_hwnd: HWND, config: AppConfig) {
     let win_event_hook = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND,
         EVENT_SYSTEM_FOREGROUND,
+        null_mut(),
+        Some(win_event_proc),
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT,
+    );
+    let focus_event_hook = SetWinEventHook(
+        EVENT_OBJECT_FOCUS,
+        EVENT_OBJECT_FOCUS,
         null_mut(),
         Some(win_event_proc),
         0,
@@ -980,6 +1067,7 @@ pub unsafe fn install_hook(tray_hwnd: HWND, config: AppConfig) {
         hook_handle,
         mouse_hook_handle,
         win_event_hook,
+        focus_event_hook,
         tsf_registered,
         held_vks: [false; 256],
         foreground_pid: initial_pid,
@@ -997,6 +1085,9 @@ pub unsafe fn uninstall_hook() {
     if let Some(state) = lock.take() {
         if !state.win_event_hook.is_null() {
             UnhookWinEvent(state.win_event_hook);
+        }
+        if !state.focus_event_hook.is_null() {
+            UnhookWinEvent(state.focus_event_hook);
         }
         if !state.hook_handle.is_null() {
             UnhookWindowsHookEx(state.hook_handle);
@@ -1586,22 +1677,22 @@ pub unsafe extern "system" fn low_level_keyboard_proc(
         return CallNextHookEx(null_mut(), n_code, w_param, l_param);
     }
 
-    // Automatic Game Mode Detection: when repeated movement patterns (Arrow keys or held WASD)
-    // are detected, switch mode to English [E] automatically to prevent gaming disruption.
-    // CRITICAL: NEVER run game detection when the engine is actively composing a syllable!
+    // Automatic Game Mode Detection: when repeated movement patterns (Arrow keys, held WASD,
+    // or rapid WASD strafing) are detected, switch mode to English [E] automatically.
+    // Runs even if the initial W/A/S/D key entered the engine buffer, because holding W
+    // first puts 'w' into the buffer before A/D/Space or auto-repeat fires.
     if is_key_down
         && state.config.auto_detect_game_mode
         && state.user_enabled
-        && state.engine.is_empty()
     {
         let now_ms = get_tick_count_64();
         if state.game_detector.record_key(vk, now_ms, &state.held_vks) {
             state.user_enabled = false;
             state.config.enabled = false;
             if let Some(proc) = &state.current_process {
-                state.per_app_modes.insert(proc.clone(), false);
+                state.per_app_modes.insert(proc.to_lowercase(), false);
             }
-            state.engine.reset_word();
+            state.engine.reset();
             state.macro_buffer.clear();
             state.english_word_buffer.clear();
 
@@ -1677,6 +1768,9 @@ pub unsafe extern "system" fn low_level_keyboard_proc(
 
     // If Ctrl, Alt or Win is pressed, pass key through without processing Vietnamese
     if ctrl_down || alt_down || win_down {
+        if is_key_down && vk < 256 {
+            state.held_vks[vk as usize] = true;
+        }
         state.engine.reset();
         state.macro_buffer.clear();
         return CallNextHookEx(null_mut(), n_code, w_param, l_param);
@@ -2349,6 +2443,7 @@ mod tests {
             hook_handle: std::ptr::null_mut(),
             mouse_hook_handle: std::ptr::null_mut(),
             win_event_hook: std::ptr::null_mut(),
+            focus_event_hook: std::ptr::null_mut(),
             tsf_registered: false,
             held_vks: [false; 256],
             foreground_pid: 0,
@@ -2873,17 +2968,55 @@ mod tests {
         assert!(tracker.record_key(0x27, 4400, &held));  // triggers arrow sequence!
         tracker.reset();
 
-        // 5. Movement Chording: holding 'W' for >= 500ms while pressing 'A' or Space
+        // 5. Movement Chording: holding 'W' for >= 250ms while pressing 'A' or Space or Shift
         held[0x57] = true; // W is held
         tracker.key_down_time[0x57] = 5000;
-        // Pressing 'A' while 'W' has been held down for 550ms
-        assert!(tracker.record_key(0x41, 5550, &held)); // triggers chording detection!
+        // Pressing 'A' while 'W' has been held down for 300ms
+        assert!(tracker.record_key(0x41, 5300, &held)); // triggers chording detection!
         tracker.reset();
+        held = [false; 256];
 
-        // Pressing 'Space' while 'W' has been held down for 550ms
+        // Pressing 'Space' while 'W' has been held down for 300ms
         held[0x57] = true;
         tracker.key_down_time[0x57] = 6000;
-        assert!(tracker.record_key(VK_SPACE, 6550, &held)); // triggers chording jump!
+        assert!(tracker.record_key(VK_SPACE, 6300, &held)); // triggers chording jump!
+        tracker.reset();
+        held = [false; 256];
+
+        // 6. Sustained single-key hold auto-repeat on 'W' >= 350ms
+        held[0x57] = true;
+        tracker.key_down_time[0x57] = 7000;
+        assert!(!tracker.record_key(0x57, 7200, &held)); // too short (200ms)
+        assert!(tracker.record_key(0x57, 7380, &held)); // >= 350ms auto-repeat triggers!
+        tracker.reset();
+        held = [false; 256];
+
+        // 7. Rapid A-D-A-D strafe within 1000ms triggers, while Vietnamese "đá" (ddas) & "đắt" (ddaws) do NOT
+        assert!(!tracker.record_key(0x44, 8000, &held)); // 'D'
+        assert!(!tracker.record_key(0x44, 8070, &held)); // 'D'
+        assert!(!tracker.record_key(0x41, 8140, &held)); // 'A'
+        assert!(!tracker.record_key(0x53, 8210, &held)); // 'S' -> "ddas" must NOT trigger
+        tracker.reset();
+
+        assert!(!tracker.record_key(0x44, 8500, &held)); // 'D'
+        assert!(!tracker.record_key(0x44, 8560, &held)); // 'D'
+        assert!(!tracker.record_key(0x41, 8620, &held)); // 'A'
+        assert!(!tracker.record_key(0x57, 8680, &held)); // 'W'
+        assert!(!tracker.record_key(0x53, 8740, &held)); // 'S' -> "ddaws" must NOT trigger
+        tracker.reset();
+
+        assert!(!tracker.record_key(0x41, 9000, &held)); // 'A'
+        assert!(!tracker.record_key(0x44, 9120, &held)); // 'D'
+        assert!(!tracker.record_key(0x41, 9240, &held)); // 'A'
+        assert!(tracker.record_key(0x44, 9360, &held));  // 'D' -> A-D-A-D strafe triggers!
+        tracker.reset();
+
+        // 8. 5-key WASD sequence without 'dd' prefix triggers
+        assert!(!tracker.record_key(0x57, 10000, &held)); // 'W'
+        assert!(!tracker.record_key(0x41, 10100, &held)); // 'A'
+        assert!(!tracker.record_key(0x53, 10200, &held)); // 'S'
+        assert!(!tracker.record_key(0x44, 10300, &held)); // 'D'
+        assert!(tracker.record_key(0x57, 10400, &held));  // 'W' -> WASDW triggers!
     }
 
     #[test]

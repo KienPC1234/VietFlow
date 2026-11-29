@@ -7,6 +7,7 @@ mod config;
 mod hook;
 mod icon;
 mod inject;
+mod omnibox;
 mod process;
 mod startup;
 mod tray;

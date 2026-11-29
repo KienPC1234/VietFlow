@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, MapVirtualKeyExW, SendInput, VkKeyScanExW, INPUT, INPUT_0, INPUT_KEYBOARD,
     KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
-    VK_BACK, VK_SHIFT,
+    VK_BACK, VK_SHIFT, VK_SPACE,
 };
 
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -38,7 +38,7 @@ const ATOMIC_CHAR_LIMIT: usize = 32;
 /// Maximum UTF-8 bytes in a 32-scalar atomic macro replacement.
 /// Use this BEFORE copying cached clipboard macros inside a keyboard hook.
 pub const MAX_ATOMIC_WORD_BREAK_UTF8_BYTES: usize = ATOMIC_CHAR_LIMIT * 4;
-const MAX_ATOMIC_INPUTS: usize = (ATOMIC_BACKSPACE_LIMIT + 2) * 2 + (ATOMIC_CHAR_LIMIT + 4) * 4;
+const MAX_ATOMIC_INPUTS: usize = (ATOMIC_BACKSPACE_LIMIT + 4) * 2 + (ATOMIC_CHAR_LIMIT + 4) * 4;
 
 #[inline]
 pub fn create_vk_input(vk: u16, key_up: bool) -> INPUT {
@@ -426,6 +426,7 @@ fn fill_atomic_unicode_inputs(
     backspaces: usize,
     text: &str,
     break_vk: Option<u16>,
+    clear_autocomplete: bool,
     inputs: &mut [INPUT; MAX_ATOMIC_INPUTS],
 ) -> Option<usize> {
     if backspaces > ATOMIC_BACKSPACE_LIMIT || text.chars().count() > ATOMIC_CHAR_LIMIT {
@@ -436,6 +437,17 @@ fn fill_atomic_unicode_inputs(
     }
     let mut count = 0usize;
     let scan = unsafe { MapVirtualKeyW(VK_BACK as u32, 0) as u16 };
+    if clear_autocomplete && backspaces > 0 {
+        // Clear browser Omnibox inline-autocomplete selection (e.g. d[iscord.com])
+        // with Space + Backspace so the real Backspaces delete the user's character
+        // instead of only dismissing the suggestion (fixing dđ / eê).
+        let space_scan = unsafe { MapVirtualKeyW(VK_SPACE as u32, 0) as u16 };
+        inputs[count] = create_vk_input_scanned(VK_SPACE, space_scan, false);
+        inputs[count + 1] = create_vk_input_scanned(VK_SPACE, space_scan, true);
+        inputs[count + 2] = create_vk_input_scanned(VK_BACK, scan, false);
+        inputs[count + 3] = create_vk_input_scanned(VK_BACK, scan, true);
+        count += 4;
+    }
     for _ in 0..backspaces {
         inputs[count] = create_vk_input_scanned(VK_BACK, scan, false);
         inputs[count + 1] = create_vk_input_scanned(VK_BACK, scan, true);
@@ -488,7 +500,7 @@ pub fn send_atomic_word_break(
         return send_checked(&inputs).0;
     }
     let mut inputs: [INPUT; MAX_ATOMIC_INPUTS] = unsafe { std::mem::zeroed() };
-    let Some(count) = fill_atomic_unicode_inputs(backspaces, text, break_vk, &mut inputs) else {
+    let Some(count) = fill_atomic_unicode_inputs(backspaces, text, break_vk, false, &mut inputs) else {
         return false;
     };
     send_checked(&inputs[..count]).0
@@ -501,12 +513,20 @@ fn send_unicode_batch_status(backspaces: usize, text: &str) -> (bool, u32) {
     }
 
     let char_count = text.chars().count();
+    let clear_autocomplete =
+        backspaces > 0 && crate::omnibox::is_browser_address_bar_focused();
 
     if backspaces <= ATOMIC_BACKSPACE_LIMIT && char_count <= ATOMIC_CHAR_LIMIT {
         let mut inputs: [INPUT; MAX_ATOMIC_INPUTS] = unsafe { std::mem::zeroed() };
         // Same checked, stack-allocated input builder as word-break ordering.
-        let count = fill_atomic_unicode_inputs(backspaces, text, None, &mut inputs)
-            .expect("validated atomic injection limits");
+        let count = fill_atomic_unicode_inputs(
+            backspaces,
+            text,
+            None,
+            clear_autocomplete,
+            &mut inputs,
+        )
+        .expect("validated atomic injection limits");
         return send_checked(&inputs[..count]);
     }
 
@@ -677,7 +697,14 @@ fn send_scancode_batch(backspaces: usize, text: &str) -> bool {
 /// with a tiny pause. Slower, but survives apps that drop fast batches.
 fn send_safe_batch(backspaces: usize, text: &str) -> bool {
     if backspaces > 0 {
-        let mut inputs = Vec::with_capacity(backspaces * 2);
+        let clear_autocomplete = crate::omnibox::is_browser_address_bar_focused();
+        let mut inputs = Vec::with_capacity((backspaces + if clear_autocomplete { 2 } else { 0 }) * 2);
+        if clear_autocomplete {
+            inputs.push(create_vk_input(VK_SPACE, false));
+            inputs.push(create_vk_input(VK_SPACE, true));
+            inputs.push(create_vk_input(VK_BACK, false));
+            inputs.push(create_vk_input(VK_BACK, true));
+        }
         for _ in 0..backspaces {
             inputs.push(create_vk_input(VK_BACK, false));
             inputs.push(create_vk_input(VK_BACK, true));
@@ -876,7 +903,7 @@ mod tests {
             let mut events: [INPUT; MAX_ATOMIC_INPUTS] = unsafe { std::mem::zeroed() };
             let text = "Vi\u{1EC7}t\u{1F980}";
             let utf16_len = text.encode_utf16().count();
-            let len = fill_atomic_unicode_inputs(2, text, Some(vk), &mut events).unwrap();
+            let len = fill_atomic_unicode_inputs(2, text, Some(vk), false, &mut events).unwrap();
             assert_eq!(len, 4 + 2 * utf16_len + 2);
             for event in events.iter().take(4) {
                 let key = unsafe { event.Anonymous.ki };
@@ -901,7 +928,7 @@ mod tests {
     #[test]
     fn word_break_space_is_emitted_exactly_once_without_virtual_break() {
         let mut events: [INPUT; MAX_ATOMIC_INPUTS] = unsafe { std::mem::zeroed() };
-        let len = fill_atomic_unicode_inputs(0, "Vi\u{1EC7}t ", None, &mut events).unwrap();
+        let len = fill_atomic_unicode_inputs(0, "Vi\u{1EC7}t ", None, false, &mut events).unwrap();
         assert_eq!(len, 2 * "Vi\u{1EC7}t ".encode_utf16().count());
         let space_down = unsafe { events[len - 2].Anonymous.ki };
         let space_up = unsafe { events[len - 1].Anonymous.ki };
@@ -926,18 +953,28 @@ mod tests {
             &"a".repeat(ATOMIC_CHAR_LIMIT + 1)
         ));
         let mut events: [INPUT; MAX_ATOMIC_INPUTS] = unsafe { std::mem::zeroed() };
-        assert!(fill_atomic_unicode_inputs(0, "vi", Some(VK_BACK), &mut events).is_none());
+        assert!(fill_atomic_unicode_inputs(0, "vi", Some(VK_BACK), false, &mut events).is_none());
         assert!(
-            fill_atomic_unicode_inputs(ATOMIC_BACKSPACE_LIMIT + 1, "a", None, &mut events)
+            fill_atomic_unicode_inputs(ATOMIC_BACKSPACE_LIMIT + 1, "a", None, false, &mut events)
                 .is_none()
         );
         assert!(fill_atomic_unicode_inputs(
             0,
             &"a".repeat(ATOMIC_CHAR_LIMIT + 1),
             None,
+            false,
             &mut events
         )
         .is_none());
+
+        // Browser address-bar autocomplete guard prepends VK_SPACE + VK_BACK before backspaces
+        let omni_len =
+            fill_atomic_unicode_inputs(1, "\u{0111}", None, true, &mut events).unwrap();
+        assert_eq!(omni_len, 8);
+        assert_eq!(unsafe { events[0].Anonymous.ki.wVk }, VK_SPACE);
+        assert_eq!(unsafe { events[2].Anonymous.ki.wVk }, VK_BACK);
+        assert_eq!(unsafe { events[4].Anonymous.ki.wVk }, VK_BACK);
+        assert_eq!(unsafe { events[6].Anonymous.ki.wScan }, '\u{0111}' as u16);
     }
 
     #[test]
@@ -978,7 +1015,7 @@ mod tests {
         for delimiter in [' ', '.', '!'] {
             let output = format!("V\u{1EC7}n{delimiter}");
             let mut events: [INPUT; MAX_ATOMIC_INPUTS] = unsafe { std::mem::zeroed() };
-            let count = fill_atomic_unicode_inputs(2, &output, None, &mut events).unwrap();
+            let count = fill_atomic_unicode_inputs(2, &output, None, false, &mut events).unwrap();
             assert_eq!(count, 4 + 2 * output.encode_utf16().count());
             let tail = unsafe { events[count - 2].Anonymous.ki };
             assert_eq!(tail.wVk, 0);
@@ -994,7 +1031,7 @@ mod tests {
     #[test]
     fn rejected_atomic_word_break_never_delivers_enter_separately() {
         let mut events: [INPUT; MAX_ATOMIC_INPUTS] = unsafe { std::mem::zeroed() };
-        let count = fill_atomic_unicode_inputs(1, "V\u{1EC7}", Some(0x0D), &mut events).unwrap();
+        let count = fill_atomic_unicode_inputs(1, "V\u{1EC7}", Some(0x0D), false, &mut events).unwrap();
         let mut calls = 0;
         let (ok, inserted) = send_checked_using(&events[..count], |batch| {
             calls += 1;
