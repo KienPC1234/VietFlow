@@ -4,7 +4,26 @@ Mọi thay đổi đáng chú ý của VietFlow được ghi ở đây.
 Định dạng dựa trên [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/),
 phiên bản theo [Semantic Versioning](https://semver.org/lang/vi/).
 
-## [0.1.5] - Unreleased
+## [0.1.6] - 2026-11-29
+
+### Added
+
+- **Giao diện Thu gọn mặc định (Compact UI)**: Mở cửa sổ nhỏ gọn tương tự UniKey / EVKey với các điều khiển thiết yếu (Bật/Tắt Tiếng Việt, Bảng mã, Kiểu gõ, Phím chuyển, Khởi động cùng Windows, Kiểm tra chính tả) và nút chuyển nhanh sang giao diện 6 tab đầy đủ.
+- **Hệ giao diện Sáng / Tối / Theo hệ thống**: Bổ sung bảng màu Sáng rõ nét (nền giấy xám sáng, chữ mực đậm) và tự động đồng bộ theo thiết lập Sáng/Tối của Windows.
+- **Biểu tượng VietFlow TSF trên thanh ngôn ngữ và khay hệ thống**: Nhúng `VietFlow-TSF.ico` trực tiếp vào `vietflow_tsf.dll`, đăng ký dưới cấu hình Tiếng Việt `VIE (0x042A)` với bàn phím vật lý US QWERTY (`0x00000409`) và bổ sung `ITfLangBarItemButton` hiển thị biểu tượng ngay trên System Tray.
+- **Tùy chọn không nhắc lại cảnh báo xung đột bộ gõ**: Chuyển hộp thoại cảnh báo khi phát hiện bộ gõ khác chạy song song sang lựa chọn Yes/No lưu vào `vietflow_config.json`, kèm công tắc bật/tắt trong mục Hệ thống.
+
+### Changed
+
+- **Nâng cấp font chữ và độ tương phản Dark Mode**: Chuyển font giao diện chính sang `Segoe UI Semibold` cỡ lớn rõ nét ghép cùng bộ icon NerdFont trong bộ nhớ; tinh chỉnh bảng màu Tối sang tông xám than dịu mắt (`#21252E` / `#E5E9F0`) thay vì nền đen chữ trắng gắt.
+
+### Fixed
+
+- **Khôi phục sửa dấu sau khi xóa khoảng trắng (VNI & Telex, cả TSF và Hook)**: Lưu lịch sử âm tiết theo dòng gõ (`word_history`), cho phép bấm Backspace xóa dấu cách sau từ vừa gõ (ví dụ `"Màu "` -> Backspace -> bấm `1`) để sửa ngay thành `"Máu"`.
+- **Khắc phục lỗi kẹt dấu và nhảy con trỏ khi xóa ký tự gõ sai trên VNI**: Giữ phím số VNI chưa áp dụng được trong buffer âm tiết hiện tại thay vì ngắt từ, đồng bộ `raw_chars` khi xóa lùi, tự phục hồi âm tiết khi xóa ký tự gây sai luật âm vị và chuyển tiếp phím `VK_BACK` vật lý trực tiếp để triệt tiêu hiện tượng giật/nhảy con trỏ.
+- **Khắc phục lỗi dính chữ quanh icon/emoji trên diễn đàn VOZ**: Gắn `ITfTextEditSink` để tự động chốt composition khi con trỏ/vùng chọn thay đổi do click chèn icon, chuyển tiếp `VK_SPACE` tự nhiên sau khi chốt từ đồng bộ để trình soạn thảo Froala/Chromium giữ nguyên `&nbsp;` cạnh thẻ `<img>`, và sửa điều kiện giữ cờ reset chuột trong `low_level_mouse_proc`.
+
+## [0.1.5] - 2026-11-25
 
 ### Added
 
