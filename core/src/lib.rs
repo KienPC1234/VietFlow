@@ -31,6 +31,10 @@ mod tests {
         let mut screen: Vec<char> = Vec::new();
         for c in input.chars() {
             let (backspaces, out) = engine.process_key(c);
+            if c == '\x08' && backspaces == 0 && out.is_empty() {
+                screen.pop();
+                continue;
+            }
             for _ in 0..backspaces {
                 screen.pop();
             }
@@ -1076,5 +1080,81 @@ mod tests {
             bk_break <= 5,
             "Without SurroundingText capability, engine must not backspace across committed space"
         );
+    }
+
+    #[test]
+    fn test_vni_and_telex_reopen_after_space_backspace() {
+        // Exact user bug report: "Màu " -> Backspace -> '1' -> "Máu" in VNI
+        let mut vni = VietFlowEngine::new(
+            EngineOptions {
+                method: InputMethod::Vni,
+                modern_style: true,
+                ..Default::default()
+            },
+            CharsetId::Unicode,
+        );
+        assert_eq!(process_string(&mut vni, "Ma2u \x081"), "Máu");
+
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "Ma2u  \x08\x081"), "Máu");
+
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "Ma2u \x080"), "Mau");
+
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "Ma2u \x08\x08y"), "Mày");
+
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "A1o ma2u \x08\x08\x08\x08\x082"), "Ào");
+
+        // Same workflow in Telex: "Màu " -> Backspace -> 's' -> "Máu"
+        let mut telex = VietFlowEngine::new(
+            EngineOptions {
+                method: InputMethod::Telex,
+                modern_style: true,
+                ..Default::default()
+            },
+            CharsetId::Unicode,
+        );
+        assert_eq!(process_string(&mut telex, "Mauf \x08s"), "Máu");
+        telex.reset();
+        assert_eq!(process_string(&mut telex, "Mauf \x08z"), "Mau");
+    }
+
+    #[test]
+    fn test_vni_typo_backspace_resumes_tone_and_minimizes_cursor_jumps() {
+        let mut vni = VietFlowEngine::new(
+            EngineOptions {
+                method: InputMethod::Vni,
+                modern_style: true,
+                ..Default::default()
+            },
+            CharsetId::Unicode,
+        );
+
+        // 1. Wrong VNI modifier ('8' after 'mo'), Backspace, then '6' -> "mô" or '7' -> "mơ"
+        assert_eq!(process_string(&mut vni, "mo8\x086"), "mô");
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "mo8\x087"), "mơ");
+
+        // 2. Typo coda ('r' in "maur") + VNI tone '1', Backspace x2, then '1' -> "máu"
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "maur1\x08\x081"), "máu");
+
+        // 3. Phonotactic mid-word restore ("màn" + typo 'a' -> "ma2na"), single Backspace heals to "màn", '1' -> "mán"
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "ma2na\x08"), "màn");
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "ma2na\x081"), "mán");
+
+        // 4. Verify minimal backspace diff (no full-word deletion / cursor jump) on VNI digit backspace
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "toan11"), "toan1");
+        let (bs, out) = vni.process_key('\x08');
+        assert_eq!(bs, 1);
+        assert_eq!(out.as_str(), "");
+        let (bs2, out2) = vni.process_key('2');
+        assert_eq!(bs2, 2);
+        assert_eq!(out2.as_str(), "àn");
     }
 }

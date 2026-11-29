@@ -73,7 +73,15 @@ uint8_t vf_engine_process_ime_key_owned(VfEngine *engine, uint32_t ch,
 VfEngine *vf_engine_create(void);
 void vf_engine_destroy(VfEngine *engine);
 void vf_engine_reset(VfEngine *engine);
+void vf_engine_reset_word(VfEngine *engine);
 bool vf_engine_is_empty(const VfEngine *engine);
+bool vf_engine_has_word_history(const VfEngine *engine);
+void vf_engine_notify_external_break(VfEngine *engine, uint32_t break_char);
+uint8_t vf_engine_notify_external_backspace_owned(
+    VfEngine *engine, VfOwnedUtf8 *out_expected_before,
+    VfOwnedUtf8 *out_updated_after);
+bool vf_engine_take_reopened_preedit_owned(VfEngine *engine,
+                                           VfOwnedUtf8 *result);
 int8_t vf_engine_take_auto_switch_request(VfEngine *engine);
 void vf_engine_push_english_word_lookback(VfEngine *engine,
                                           const uint8_t *word_utf8, size_t len);

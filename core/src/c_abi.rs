@@ -58,6 +58,111 @@ pub unsafe extern "C" fn vf_engine_reset(engine: *mut c_void) {
     }
 }
 
+/// Reset only the active syllable buffer while preserving line word-history and AutoSwitch lookback.
+///
+/// # Safety
+/// `engine` must be a valid engine pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn vf_engine_reset_word(engine: *mut c_void) {
+    if let Some(engine) = (engine as *mut VietFlowEngine).as_mut() {
+        engine.reset_word();
+    }
+}
+
+/// Returns true when the engine holds committed word history or a reopened syllable on the current line.
+///
+/// # Safety
+/// `engine` must be a valid engine pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn vf_engine_has_word_history(engine: *const c_void) -> bool {
+    match (engine as *const VietFlowEngine).as_ref() {
+        Some(engine) => engine.has_word_history(),
+        None => false,
+    }
+}
+
+/// Records an external break character (such as a space typed while IME preedit was idle).
+///
+/// # Safety
+/// `engine` must be a valid engine pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn vf_engine_notify_external_break(engine: *mut c_void, break_char: u32) {
+    if let Some(engine) = (engine as *mut VietFlowEngine).as_mut() {
+        if let Some(c) = char::from_u32(break_char) {
+            engine.record_external_break(c);
+        } else {
+            engine.reset();
+        }
+    }
+}
+
+/// Notifies the engine of a Backspace handled while no IME composition is open.
+/// Returns `0` when the native Backspace can pass through directly, or `1` when
+/// an earlier vowel changed (populating `out_expected_before` and `out_updated_after`).
+///
+/// # Safety
+/// `engine` must be valid; output slots if non-null must point to writable `VfOwnedUtf8`.
+#[no_mangle]
+pub unsafe extern "C" fn vf_engine_notify_external_backspace_owned(
+    engine: *mut c_void,
+    out_expected_before: *mut VfOwnedUtf8,
+    out_updated_after: *mut VfOwnedUtf8,
+) -> u8 {
+    if !out_expected_before.is_null() {
+        *out_expected_before = VfOwnedUtf8 {
+            data: std::ptr::null_mut(),
+            len: 0,
+        };
+    }
+    if !out_updated_after.is_null() {
+        *out_updated_after = VfOwnedUtf8 {
+            data: std::ptr::null_mut(),
+            len: 0,
+        };
+    }
+    let Some(engine) = (engine as *mut VietFlowEngine).as_mut() else {
+        return 0;
+    };
+    if let Some((before, after)) = engine.notify_external_backspace() {
+        if !out_expected_before.is_null() {
+            let _ = write_owned_utf8(before.as_str().to_owned(), out_expected_before);
+        }
+        if !out_updated_after.is_null() {
+            let _ = write_owned_utf8(after.as_str().to_owned(), out_updated_after);
+        }
+        1
+    } else {
+        0
+    }
+}
+
+/// Takes any syllable preedit reopened by Backspace across a word break so an IME
+/// host (e.g. Windows TSF) can reconvert those committed characters into a live composition.
+///
+/// # Safety
+/// `engine` must be valid; `result` must point to a writable `VfOwnedUtf8`.
+#[no_mangle]
+pub unsafe extern "C" fn vf_engine_take_reopened_preedit_owned(
+    engine: *mut c_void,
+    result: *mut VfOwnedUtf8,
+) -> bool {
+    if result.is_null() {
+        return false;
+    }
+    *result = VfOwnedUtf8 {
+        data: std::ptr::null_mut(),
+        len: 0,
+    };
+    let Some(engine) = (engine as *mut VietFlowEngine).as_mut() else {
+        return false;
+    };
+    let preedit = engine.take_reopened_preedit();
+    if preedit.is_empty() {
+        return false;
+    }
+    write_owned_utf8(preedit.as_str().to_owned(), result)
+}
+
 /// Configure the input method (0: Telex, 1: VNI, 2: VIQR, 3: Simple, 4: Simple 2, 5: Hybrid).
 ///
 /// # Safety
@@ -1141,6 +1246,66 @@ mod tests {
             vf_owned_utf8_free(commit);
             assert!(vf_engine_is_empty(engine));
             assert_eq!(vf_engine_take_auto_switch_request(engine), -1);
+
+            // Verify TSF committed word reopen across Space + Backspace in VNI ("Màu " -> Backspace -> '1' -> "Máu")
+            vf_engine_reset(engine);
+            vf_engine_set_method(engine, 1); // VNI
+            vf_engine_set_modern_style(engine, true);
+            for ch in ['M', 'a', 'u', '2'] {
+                let mut pre = VfOwnedUtf8 {
+                    data: std::ptr::null_mut(),
+                    len: 0,
+                };
+                assert_eq!(
+                    vf_engine_process_ime_key_owned(engine, ch as u32, 0, &mut pre),
+                    ImeAction::UpdatePreedit as u8
+                );
+                vf_owned_utf8_free(pre);
+            }
+            let mut fin = VfOwnedUtf8 {
+                data: std::ptr::null_mut(),
+                len: 0,
+            };
+            assert!(vf_engine_finish_on_break_owned(engine, ' ' as u32, &mut fin));
+            let fin_str = std::str::from_utf8(std::slice::from_raw_parts(fin.data, fin.len)).unwrap();
+            assert_eq!(fin_str, "Màu");
+            vf_owned_utf8_free(fin);
+            assert!(vf_engine_has_word_history(engine));
+
+            let mut exp_before = VfOwnedUtf8 {
+                data: std::ptr::null_mut(),
+                len: 0,
+            };
+            let mut upd_after = VfOwnedUtf8 {
+                data: std::ptr::null_mut(),
+                len: 0,
+            };
+            assert_eq!(
+                vf_engine_notify_external_backspace_owned(engine, &mut exp_before, &mut upd_after),
+                0
+            );
+            let mut reopened = VfOwnedUtf8 {
+                data: std::ptr::null_mut(),
+                len: 0,
+            };
+            assert!(vf_engine_take_reopened_preedit_owned(engine, &mut reopened));
+            let reopened_str =
+                std::str::from_utf8(std::slice::from_raw_parts(reopened.data, reopened.len)).unwrap();
+            assert_eq!(reopened_str, "Màu");
+            vf_owned_utf8_free(reopened);
+
+            let mut fixed = VfOwnedUtf8 {
+                data: std::ptr::null_mut(),
+                len: 0,
+            };
+            assert_eq!(
+                vf_engine_process_ime_key_owned(engine, '1' as u32, 0, &mut fixed),
+                ImeAction::UpdatePreedit as u8
+            );
+            let fixed_str =
+                std::str::from_utf8(std::slice::from_raw_parts(fixed.data, fixed.len)).unwrap();
+            assert_eq!(fixed_str, "Máu");
+            vf_owned_utf8_free(fixed);
 
             vf_engine_destroy(engine);
         }

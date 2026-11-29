@@ -49,6 +49,30 @@ impl Slot {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CommittedWord {
+    buffer: Vec<Slot>,
+    raw_chars: Vec<char>,
+    word_form: WordForm,
+    current_tone: VnLexiTone,
+    has_ending_consonant: bool,
+    display_len: usize,
+    vowel_start: usize,
+    vowel_count: usize,
+    display_shadow: Vec<char>,
+    temp_disabled: bool,
+    restored_from_phonotactics: bool,
+    trailing_breaks: Vec<char>,
+}
+
+const MAX_WORD_HISTORY: usize = 8;
+const MAX_TRAILING_BREAKS: usize = 16;
+
+#[inline]
+fn is_restorable_break_char(c: char) -> bool {
+    matches!(c, ' ' | ',' | '.' | ';' | ':' | '!' | '?')
+}
+
 pub struct VietFlowEngine {
     pub options: EngineOptions,
     pub charset: CharsetId,
@@ -67,6 +91,9 @@ pub struct VietFlowEngine {
     display_shadow: Vec<char>,
     last_key_time_ms: u64,
     pub temp_disabled: bool,
+    restored_from_phonotactics: bool,
+    word_history: Vec<CommittedWord>,
+    reopened_preedit: KeyText,
     pub lookback: crate::autoswitch::LookbackBuffer,
     pub auto_switch_requested: Option<bool>,
     pub pending_doubled_fix: bool,
@@ -96,6 +123,9 @@ impl VietFlowEngine {
             display_shadow: Vec::with_capacity(32),
             last_key_time_ms: 0,
             temp_disabled: false,
+            restored_from_phonotactics: false,
+            word_history: Vec::with_capacity(MAX_WORD_HISTORY),
+            reopened_preedit: KeyText::new(),
             lookback: crate::autoswitch::LookbackBuffer::new(),
             auto_switch_requested: None,
             pending_doubled_fix: false,
@@ -105,9 +135,113 @@ impl VietFlowEngine {
     pub fn reset(&mut self) {
         self.reset_word();
         self.display_shadow.clear();
+        self.word_history.clear();
+        self.reopened_preedit = KeyText::new();
         self.lookback.clear();
         self.auto_switch_requested = None;
         self.pending_doubled_fix = false;
+    }
+
+    fn save_current_word_to_history(&mut self, display_word: &str, break_char: char) {
+        if self.buffer.is_empty() || !is_restorable_break_char(break_char) {
+            self.word_history.clear();
+            return;
+        }
+        if self.word_history.len() >= MAX_WORD_HISTORY {
+            self.word_history.remove(0);
+        }
+        let shadow: Vec<char> = display_word.chars().collect();
+        let disp_len = shadow.len();
+        self.word_history.push(CommittedWord {
+            buffer: self.buffer.clone(),
+            raw_chars: self.raw_chars.clone(),
+            word_form: self.word_form,
+            current_tone: self.current_tone,
+            has_ending_consonant: self.has_ending_consonant,
+            display_len: disp_len,
+            vowel_start: self.vowel_start,
+            vowel_count: self.vowel_count,
+            display_shadow: shadow,
+            temp_disabled: self.temp_disabled,
+            restored_from_phonotactics: self.restored_from_phonotactics,
+            trailing_breaks: vec![break_char],
+        });
+    }
+
+    pub fn record_external_break(&mut self, break_char: char) {
+        self.reopened_preedit = KeyText::new();
+        if !is_restorable_break_char(break_char) {
+            self.word_history.clear();
+            return;
+        }
+        if let Some(last) = self.word_history.last_mut() {
+            if last.trailing_breaks.len() < MAX_TRAILING_BREAKS {
+                last.trailing_breaks.push(break_char);
+            } else {
+                self.word_history.clear();
+            }
+        }
+    }
+
+    fn step_word_history_backspace(&mut self) -> bool {
+        let Some(last) = self.word_history.last_mut() else {
+            return false;
+        };
+        last.trailing_breaks.pop();
+        if last.trailing_breaks.is_empty() {
+            let committed = self.word_history.pop().unwrap();
+            self.buffer = committed.buffer;
+            self.raw_chars = committed.raw_chars;
+            self.word_form = committed.word_form;
+            self.current_tone = committed.current_tone;
+            self.has_ending_consonant = committed.has_ending_consonant;
+            self.display_len = committed.display_len;
+            self.vowel_start = committed.vowel_start;
+            self.vowel_count = committed.vowel_count;
+            self.display_shadow = committed.display_shadow;
+            self.temp_disabled = committed.temp_disabled;
+            self.restored_from_phonotactics = committed.restored_from_phonotactics;
+            self.reopened_preedit = self.current_preedit_key_text();
+        }
+        true
+    }
+
+    pub fn has_word_history(&self) -> bool {
+        !self.word_history.is_empty() || !self.reopened_preedit.is_empty()
+    }
+
+    pub fn take_reopened_preedit(&mut self) -> KeyText {
+        let out = self.reopened_preedit.clone();
+        self.reopened_preedit = KeyText::new();
+        out
+    }
+
+    /// Handles a host-level Backspace when no IME composition is currently open
+    /// (e.g. Windows TSF after committing `"Màu "`).
+    /// Returns `Some((expected_before, updated_after))` ONLY when deleting the
+    /// last character of a reopened word also altered an earlier character
+    /// (such as tone re-positioning), requiring the host to rewrite the word;
+    /// returns `None` when letting the native Backspace delete 1 character keeps
+    /// the document and engine in lockstep.
+    pub fn notify_external_backspace(&mut self) -> Option<(KeyText, KeyText)> {
+        if self.buffer.is_empty() {
+            let _ = self.step_word_history_backspace();
+            return None;
+        }
+        if !self.reopened_preedit.is_empty() {
+            let before = self.reopened_preedit.clone();
+            let _ = self.process_backspace();
+            let after = self.current_preedit_key_text();
+            let before_chars = before.chars().count();
+            let after_chars = after.chars().count();
+            if before_chars == after_chars + 1 && before.as_str().starts_with(after.as_str()) {
+                self.reopened_preedit = after;
+                return None;
+            }
+            self.reopened_preedit = KeyText::new();
+            return Some((before, after));
+        }
+        None
     }
 
     /// Returns true if the internal syllable buffer is empty (no active composition).
@@ -143,8 +277,9 @@ impl VietFlowEngine {
     /// Evaluates word-break actions (macro expansion, AutoSwitch, English auto-restore) for IME preedit.
     /// Returns the finalized `KeyText` without heap allocation for normal words.
     /// Resets the engine word buffer in all cases.
-    pub fn finish_composition_on_break_key_text(&mut self, _break_char: char) -> KeyText {
+    pub fn finish_composition_on_break_key_text(&mut self, break_char: char) -> KeyText {
         self.auto_switch_requested = None;
+        self.reopened_preedit = KeyText::new();
 
         // 1. Check macro expansion
         if self.options.enable_macro
@@ -152,6 +287,7 @@ impl VietFlowEngine {
             && (!self.buffer.is_empty() || !self.raw_chars.is_empty())
         {
             if let Some(replacement) = self.lookup_raw_macro() {
+                self.word_history.clear();
                 self.reset_word();
                 return KeyText::from_str(&replacement);
             }
@@ -184,6 +320,7 @@ impl VietFlowEngine {
                         self.auto_switch_requested = Some(false);
                         self.lookback
                             .push_word(trimmed_raw.as_str(), trimmed_raw.as_str(), true);
+                        self.word_history.clear();
                         self.reset_word();
                         return trimmed_raw;
                     }
@@ -193,6 +330,7 @@ impl VietFlowEngine {
             let is_slang = crate::autoswitch::is_vietnamese_abbrev_or_slang(raw_lower.as_str());
             let prev_disp = self.lookback.prev_display();
             let should_switch = !is_slang
+                && !self.ends_with_unapplied_vni_digit()
                 && crate::autoswitch::should_restore_to_english(
                     raw_word.as_str(),
                     display_word.as_str(),
@@ -206,6 +344,11 @@ impl VietFlowEngine {
                 self.auto_switch_requested = if is_already_raw { None } else { Some(false) };
                 self.lookback
                     .push_word(raw_word.as_str(), raw_word.as_str(), true);
+                if is_already_raw {
+                    self.save_current_word_to_history(raw_word.as_str(), break_char);
+                } else {
+                    self.word_history.clear();
+                }
                 self.reset_word();
                 return raw_word;
             }
@@ -224,6 +367,7 @@ impl VietFlowEngine {
         let should_restore = self.options.spell_check
             && self.options.auto_non_vn_restore
             && !self.buffer.is_empty()
+            && !self.ends_with_unapplied_vni_digit()
             && (self.matches_english_keyword(raw_lower.as_str())
                 || (is_slang && display_word.as_str() != raw_word.as_str())
                 || (!self.temp_disabled
@@ -231,10 +375,12 @@ impl VietFlowEngine {
                     && !self.is_valid_vietnamese_word()));
 
         if should_restore {
+            self.word_history.clear();
             self.reset_word();
             return raw_word;
         }
 
+        self.save_current_word_to_history(display_word.as_str(), break_char);
         self.reset_word();
         display_word
     }
@@ -263,6 +409,7 @@ impl VietFlowEngine {
         }
 
         if c == '\x08' {
+            self.reopened_preedit = KeyText::new();
             if self.buffer.is_empty() && self.raw_chars.is_empty() {
                 return (ImeAction::PassThrough, KeyText::new());
             }
@@ -272,14 +419,19 @@ impl VietFlowEngine {
         }
 
         if matches!(c, '\r' | '\n' | '\t') {
+            self.reopened_preedit = KeyText::new();
             if self.buffer.is_empty() && self.raw_chars.is_empty() {
+                self.word_history.clear();
                 return (ImeAction::PassThrough, KeyText::new());
             }
             let finalized = self.finish_composition_on_break_key_text(c);
+            self.word_history.clear();
             return (ImeAction::CommitAndForward, finalized);
         }
 
         if c == '\x1b' {
+            self.reopened_preedit = KeyText::new();
+            self.word_history.clear();
             if self.buffer.is_empty() && self.raw_chars.is_empty() {
                 return (ImeAction::PassThrough, KeyText::new());
             }
@@ -288,8 +440,10 @@ impl VietFlowEngine {
             return (ImeAction::CommitAndConsume, current);
         }
 
+        self.reopened_preedit = KeyText::new();
         if self.buffer.is_empty() {
             self.temp_disabled = false;
+            self.restored_from_phonotactics = false;
             if self.options.method == InputMethod::Telex && matches!(c, '[' | ']' | '{' | '}') {
                 let _ = self.try_bracket_shortcut(c);
                 return (ImeAction::UpdatePreedit, self.current_preedit_key_text());
@@ -302,6 +456,7 @@ impl VietFlowEngine {
                 let _ = self.process_first_letter(c);
                 return (ImeAction::UpdatePreedit, self.current_preedit_key_text());
             }
+            self.record_external_break(c);
             return (ImeAction::PassThrough, KeyText::new());
         }
 
@@ -319,6 +474,7 @@ impl VietFlowEngine {
             if last_raw == Some(c) && last_is_bracket {
                 let mut out = self.encode_range(0, self.buffer.len() - 1);
                 out.push_char(c);
+                self.word_history.clear();
                 self.reset_word();
                 return (ImeAction::CommitAndConsume, out);
             }
@@ -344,6 +500,8 @@ impl VietFlowEngine {
         self.vowel_count = 0;
         self.display_shadow.clear();
         self.temp_disabled = false;
+        self.restored_from_phonotactics = false;
+        self.reopened_preedit = KeyText::new();
         self.pending_doubled_fix = false;
     }
 
@@ -362,6 +520,16 @@ impl VietFlowEngine {
             self.last_key_time_ms = now_ms;
         }
 
+        if c == '\x08'
+            && self.buffer.is_empty()
+            && self.options.can_rewrite_previous_word
+            && self.step_word_history_backspace()
+        {
+            self.reopened_preedit = KeyText::new();
+            return (0, KeyText::new());
+        }
+        self.reopened_preedit = KeyText::new();
+
         let (raw_bk, out) = self.process_key_raw(c);
         self.diff_engine_output(raw_bk, out)
     }
@@ -371,9 +539,7 @@ impl VietFlowEngine {
             return (0, out);
         }
 
-        let contains_break = out
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_ascii_punctuation() || c.is_ascii_digit());
+        let contains_break = self.buffer.is_empty();
 
         let shadow_len = self.display_shadow.len();
         if contains_break || raw_bk > shadow_len {
@@ -429,6 +595,21 @@ impl VietFlowEngine {
         ) && matches!(c, 'w' | 'W')
     }
 
+    #[inline]
+    fn is_in_word_vni_digit(&self, c: char) -> bool {
+        matches!(self.options.method, InputMethod::Vni | InputMethod::TelexVni)
+            && c.is_ascii_digit()
+    }
+
+    #[inline]
+    fn ends_with_unapplied_vni_digit(&self) -> bool {
+        matches!(self.options.method, InputMethod::Vni | InputMethod::TelexVni)
+            && self
+                .buffer
+                .last()
+                .is_some_and(|slot| slot.raw_char.is_ascii_digit())
+    }
+
     fn process_key_raw(&mut self, c: char) -> (usize, KeyText) {
         if c == '\x08' {
             return self.process_backspace();
@@ -443,6 +624,7 @@ impl VietFlowEngine {
 
         if self.buffer.is_empty() {
             self.temp_disabled = false;
+            self.restored_from_phonotactics = false;
 
             if self.starts_lone_w(c) {
                 return self.process_lone_w(c);
@@ -452,6 +634,7 @@ impl VietFlowEngine {
                 return self.process_first_letter(c);
             }
 
+            self.record_external_break(c);
             return (0, KeyText::from_char(c));
         }
 
@@ -478,9 +661,9 @@ impl VietFlowEngine {
         }
 
         // When temporary key disable is active (e.g. after tone/accent undo or foreign word restoration),
-        // let all subsequent alphabetic letters pass through without forming Vietnamese marks.
+        // let all subsequent alphabetic letters (and VNI digits) pass through without forming Vietnamese marks.
         if self.temp_disabled {
-            if is_letter_fast(c) {
+            if is_letter_fast(c) || self.is_in_word_vni_digit(c) {
                 return Some(self.append_non_vn_letter(c));
             }
             return None;
@@ -535,6 +718,13 @@ impl VietFlowEngine {
         // Subsequent letters
         if is_letter_fast(c) {
             return Some(self.process_subsequent_letter(c));
+        }
+
+        // Unapplied VNI digits (e.g. typing '8' after 'mo', or '1' after a typo coda 'maur'):
+        // keep the digit inside the syllable buffer instead of resetting the word so Backspace
+        // cleanly deletes the typo and preserves tone/mark editing on the base syllable.
+        if self.is_in_word_vni_digit(c) {
+            return Some(self.append_non_vn_letter(c));
         }
 
         None
@@ -1371,6 +1561,7 @@ impl VietFlowEngine {
                 let backspaces = self.display_len;
                 let mut out = KeyText::from_str(&replacement);
                 out.push_char(c);
+                self.word_history.clear();
                 self.reset_word();
                 return (backspaces, out);
             }
@@ -1408,6 +1599,7 @@ impl VietFlowEngine {
                         self.auto_switch_requested = Some(false);
                         self.lookback
                             .push_word(trimmed_raw.as_str(), trimmed_raw.as_str(), true);
+                        self.word_history.clear();
                         self.reset_word();
                         return (backspaces, out);
                     }
@@ -1417,6 +1609,7 @@ impl VietFlowEngine {
             // 2. Check AutoSwitch restore to English
             let prev_disp = self.lookback.prev_display();
             let should_switch = !is_slang
+                && !self.ends_with_unapplied_vni_digit()
                 && crate::autoswitch::should_restore_to_english(
                     raw_word.as_str(),
                     display_word.as_str(),
@@ -1425,6 +1618,7 @@ impl VietFlowEngine {
                 );
             let is_english_keyword = !is_slang && self.matches_english_keyword(raw_lower.as_str());
             let is_english_word = !is_slang
+                && !self.ends_with_unapplied_vni_digit()
                 && (is_english_keyword
                     || should_switch
                     || crate::autoswitch::lookup_en_score(raw_lower.as_str()).is_some());
@@ -1443,6 +1637,7 @@ impl VietFlowEngine {
                         self.auto_switch_requested = Some(false);
                         self.lookback
                             .push_word(raw_word.as_str(), raw_word.as_str(), true);
+                        self.word_history.clear();
                         self.reset_word();
                         return (total_backspaces, out);
                     }
@@ -1451,14 +1646,10 @@ impl VietFlowEngine {
                 if should_switch || is_english_keyword {
                     let is_already_raw = display_word.as_str() == raw_word.as_str();
                     if is_already_raw {
-                        // Bilingual smoothness: the English word needed no visible
-                        // correction (e.g. "open", "report", "hello"), so keep VN
-                        // mode instead of ping-ponging V->E on every code-switched
-                        // word. Only request a mode switch when we actually had to
-                        // restore mangled text (display != raw).
                         self.auto_switch_requested = None;
                         self.lookback
                             .push_word(raw_word.as_str(), raw_word.as_str(), true);
+                        self.save_current_word_to_history(raw_word.as_str(), c);
                         self.reset_word();
                         return (0, KeyText::from_char(c));
                     }
@@ -1471,6 +1662,7 @@ impl VietFlowEngine {
                         &o.as_str()[..o.len() - c.len_utf8()],
                         true,
                     );
+                    self.word_history.clear();
                     self.reset_word();
                     return (bk, o);
                 }
@@ -1483,6 +1675,7 @@ impl VietFlowEngine {
         let should_restore = self.options.spell_check
             && self.options.auto_non_vn_restore
             && !self.buffer.is_empty()
+            && !self.ends_with_unapplied_vni_digit()
             && (self.matches_english_keyword(raw_lower.as_str())
                 || (is_slang && display_word.as_str() != raw_word.as_str())
                 || (!self.temp_disabled
@@ -1511,10 +1704,12 @@ impl VietFlowEngine {
             }
             out.push_char(c);
 
+            self.word_history.clear();
             self.reset_word();
             return (backspaces, out);
         }
 
+        self.save_current_word_to_history(display_word.as_str(), c);
         self.reset_word();
         (0, KeyText::from_char(c))
     }
@@ -1554,35 +1749,61 @@ impl VietFlowEngine {
         self.display_len = prefix_len + out.chars().count();
         self.clear_vowels();
         self.temp_disabled = true;
+        self.restored_from_phonotactics = true;
 
         (backspaces, out)
     }
 
     fn process_backspace(&mut self) -> (usize, KeyText) {
+        if self.restored_from_phonotactics {
+            let prev_display_len = self.display_len;
+            let mut remaining_raw = std::mem::take(&mut self.raw_chars);
+            remaining_raw.pop();
+            self.reset_word();
+            if remaining_raw.is_empty() {
+                return (prev_display_len, KeyText::new());
+            }
+            for ch in remaining_raw {
+                let _ = self.process_key_raw(ch);
+            }
+            let out = self.current_preedit_key_text();
+            self.display_len = out.chars().count();
+            return (prev_display_len, out);
+        }
+
+        let was_temp_disabled = self.temp_disabled;
         if self.temp_disabled {
             self.temp_disabled = false;
             self.raw_chars = self.buffer.iter().map(|s| s.raw_char).collect();
         }
 
-        if !self.raw_chars.is_empty() {
-            self.raw_chars.pop();
-        }
-
         if self.buffer.is_empty() {
+            if !self.raw_chars.is_empty() {
+                self.raw_chars.pop();
+            }
             return (0, KeyText::new());
         }
 
         let word_len = self.measure_range(0, self.buffer.len());
 
         if self.display_len > word_len {
+            if !self.raw_chars.is_empty() {
+                self.raw_chars.pop();
+            }
             let bk = self.display_len - word_len;
             self.display_len = word_len;
             return (bk, KeyText::new());
         }
 
         let prev_display_len = self.display_len;
-        let removed_tone = self.buffer.last().map(|s| s.tone != VnLexiTone::None).unwrap_or(false);
-        self.buffer.pop();
+        let popped_slot = self.buffer.pop().unwrap();
+        let removed_tone = popped_slot.tone != VnLexiTone::None;
+
+        if was_temp_disabled {
+            self.raw_chars.pop();
+        } else {
+            self.prune_raw_chars_for_popped_slot(&popped_slot, removed_tone);
+        }
 
         if self.buffer.is_empty() {
             self.reset_word();
@@ -1600,6 +1821,33 @@ impl VietFlowEngine {
         let out = self.encode_range(0, self.buffer.len());
         self.display_len = out.chars().count();
         (prev_display_len, out)
+    }
+
+    fn prune_raw_chars_for_popped_slot(&mut self, popped: &Slot, removed_tone: bool) {
+        if let Some(pos) = self.raw_chars.iter().rposition(|&rc| rc == popped.raw_char) {
+            self.raw_chars.remove(pos);
+        } else {
+            self.raw_chars.pop();
+        }
+        if removed_tone {
+            if let Some(pos) = self
+                .raw_chars
+                .iter()
+                .rposition(|&rc| get_tone_key(rc, self.options.method) != ToneKeyType::None)
+            {
+                self.raw_chars.remove(pos);
+            }
+        }
+        if popped.modified && !matches!(to_lower_ascii(popped.raw_char), '[' | ']' | '{' | '}' | 'w')
+        {
+            if let Some(pos) = self.raw_chars.iter().rposition(|&rc| {
+                get_modify_key(rc, self.options.method) != ModifyKeyType::None
+                    || (self.is_double_key_modify(rc)
+                        && to_lower_ascii(rc) == to_lower_ascii(popped.raw_char))
+            }) {
+                self.raw_chars.remove(pos);
+            }
+        }
     }
 
     fn rebuild_current_word(&mut self) -> (usize, KeyText) {
@@ -1802,6 +2050,12 @@ impl VietFlowEngine {
 
         if self.buffer.is_empty() {
             self.word_form = WordForm::Empty;
+            self.has_ending_consonant = false;
+            return;
+        }
+
+        if self.buffer.iter().any(|s| s.lexi == VnLexiName::NonVnChar) {
+            self.word_form = WordForm::NonVn;
             self.has_ending_consonant = false;
             return;
         }
