@@ -70,7 +70,7 @@ const MAX_TRAILING_BREAKS: usize = 16;
 
 #[inline]
 fn is_restorable_break_char(c: char) -> bool {
-    matches!(c, ' ' | ',' | '.' | ';' | ':' | '!' | '?')
+    matches!(c, ' ' | ',' | '.' | ';' | ':' | '!' | '?' | '0'..='9')
 }
 
 pub struct VietFlowEngine {
@@ -1521,8 +1521,7 @@ impl VietFlowEngine {
 
         // Modify the nearest preceding a, o or u inside the vowel nucleus
         for i in (vowel_start..self.buffer.len()).rev() {
-            let slot = &mut self.buffer[i];
-            let c = to_lower_ascii(slot.raw_char);
+            let c = to_lower_ascii(self.buffer[i].raw_char);
 
             if c == 'a' {
                 if matches!(
@@ -1532,21 +1531,42 @@ impl VietFlowEngine {
                         | InputMethod::TelexSimple2
                         | InputMethod::TelexVni
                 ) {
+                    let slot = &mut self.buffer[i];
                     slot.lexi = if slot.is_upper { VnLexiName::Ah } else { VnLexiName::ah };
-                } else {
-                    continue;
+                    slot.modified = true;
+                    self.refresh_tone_position();
+                    return Some(self.rebuild_current_word());
                 }
-            } else if c == 'o' {
-                slot.lexi = if slot.is_upper { VnLexiName::Oh } else { VnLexiName::oh };
-            } else if c == 'u' {
-                slot.lexi = if slot.is_upper { VnLexiName::Uh } else { VnLexiName::uh };
-            } else {
                 continue;
+            } else if c == 'o' {
+                let slot = &mut self.buffer[i];
+                slot.lexi = if slot.is_upper { VnLexiName::Oh } else { VnLexiName::oh };
+                slot.modified = true;
+                self.refresh_tone_position();
+                return Some(self.rebuild_current_word());
+            } else if c == 'u' {
+                // Vietnamese only has "ưu" (lưu, hưu, cưu...), never "uư".
+                // When two 'u's are adjacent (e.g. "luu7" / "luuw"), horn the first 'u'.
+                let target_idx = if i > vowel_start && to_lower_ascii(self.buffer[i - 1].raw_char) == 'u' {
+                    if matches!(self.buffer[i - 1].lexi, VnLexiName::uh | VnLexiName::Uh) {
+                        let prev = &mut self.buffer[i - 1];
+                        prev.lexi = if prev.is_upper { VnLexiName::U } else { VnLexiName::u };
+                        prev.modified = false;
+                        self.temp_disabled = true;
+                        self.refresh_tone_position();
+                        self.buffer.push(Slot::new(raw_key));
+                        return Some(self.rebuild_current_word());
+                    }
+                    i - 1
+                } else {
+                    i
+                };
+                let slot = &mut self.buffer[target_idx];
+                slot.lexi = if slot.is_upper { VnLexiName::Uh } else { VnLexiName::uh };
+                slot.modified = true;
+                self.refresh_tone_position();
+                return Some(self.rebuild_current_word());
             }
-
-            slot.modified = true;
-            self.refresh_tone_position();
-            return Some(self.rebuild_current_word());
         }
 
         None

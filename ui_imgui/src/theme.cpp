@@ -214,6 +214,7 @@ void ApplyTheme(float dpi_scale, int ui_theme) {
     s_is_dark_theme = ResolveIsDarkTheme(ui_theme);
 
     ImGuiStyle& style = ImGui::GetStyle();
+    style = ImGuiStyle(); // Reset all fields so ScaleAllSizes(dpi_scale) is idempotent on theme switches
     if (s_is_dark_theme) {
         ImGui::StyleColorsDark(&style);
     } else {

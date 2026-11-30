@@ -1119,6 +1119,59 @@ mod tests {
         assert_eq!(process_string(&mut telex, "Mauf \x08s"), "Máu");
         telex.reset();
         assert_eq!(process_string(&mut telex, "Mauf \x08z"), "Mau");
+
+        // Digit-break and space+digit reopen: "A2" -> Backspace -> "Á", "A 2" -> Backspace x2 -> "Á"
+        telex.reset();
+        assert_eq!(process_string(&mut telex, "A2\x08s"), "Á");
+        telex.reset();
+        assert_eq!(process_string(&mut telex, "A 2\x08\x08s"), "Á");
+
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "A 2\x08\x081"), "Á");
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "A22\x081"), "Á");
+    }
+
+    #[test]
+    fn test_vni_and_telex_uu_horn_forms_lưu() {
+        let mut vni = VietFlowEngine::new(
+            EngineOptions {
+                method: InputMethod::Vni,
+                modern_style: true,
+                ..Default::default()
+            },
+            CharsetId::Unicode,
+        );
+        for (input, expected) in [
+            ("luu7", "lưu"),
+            ("Luu7", "Lưu"),
+            ("luu71", "lứu"),
+            ("luu17", "lứu"),
+            ("cuu73", "cửu"),
+            ("huu74", "hữu"),
+            ("luu77", "luu7"),
+        ] {
+            vni.reset();
+            assert_eq!(process_string(&mut vni, input), expected, "VNI uu horn failed for {input}");
+        }
+
+        let mut telex = VietFlowEngine::new(
+            EngineOptions {
+                method: InputMethod::Telex,
+                modern_style: true,
+                ..Default::default()
+            },
+            CharsetId::Unicode,
+        );
+        for (input, expected) in [
+            ("luuw", "lưu"),
+            ("Luuw", "Lưu"),
+            ("luuws", "lứu"),
+            ("luuww", "luuw"),
+        ] {
+            telex.reset();
+            assert_eq!(process_string(&mut telex, input), expected, "Telex uu horn failed for {input}");
+        }
     }
 
     #[test]

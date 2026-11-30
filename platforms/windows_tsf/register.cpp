@@ -73,6 +73,10 @@ static void CleanupRedundantVietnameseLayouts() {
     RegDeleteVal(HKEY_CURRENT_USER, L"Keyboard Layout\\Substitutes", L"0000042A");
     RegDeleteVal(HKEY_CURRENT_USER, L"Keyboard Layout\\Substitutes", L"d001042a");
     RegDeleteVal(HKEY_CURRENT_USER, L"Keyboard Layout\\Substitutes", L"d001042A");
+    RegDeleteVal(HKEY_CURRENT_USER, L"Control Panel\\International\\User Profile\\vi", L"042A:00000409");
+    RegDeleteVal(HKEY_CURRENT_USER, L"Control Panel\\International\\User Profile\\vi", L"042A:0000042A");
+    RegDeleteVal(HKEY_CURRENT_USER, L"Control Panel\\International\\User Profile\\vi", L"042a:00000409");
+    RegDeleteVal(HKEY_CURRENT_USER, L"Control Panel\\International\\User Profile\\vi", L"042a:0000042a");
 
     HKEY hPreload = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Keyboard Layout\\Preload", 0, KEY_READ | KEY_SET_VALUE, &hPreload) == ERROR_SUCCESS && hPreload) {
@@ -134,6 +138,7 @@ HRESULT RegisterServer(HMODULE hModule) {
     }
 
     CleanupLegacyRegistrations();
+    CleanupRedundantVietnameseLayouts();
 
     // 1. Register COM InprocServer32 in HKLM, HKCU, and HKCR
     std::wstring clsidSubkeyHklm = std::wstring(L"SOFTWARE\\Classes\\CLSID\\") + c_szClsidStr;
@@ -249,6 +254,7 @@ HRESULT UnregisterServer() {
     CallInstallLayoutOrTip(layout042a, true);
 
     CleanupLegacyRegistrations();
+    CleanupRedundantVietnameseLayouts();
 
     // 1. Unregister Categories
     ITfCategoryMgr* pCatMgr = nullptr;

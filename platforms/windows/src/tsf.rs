@@ -787,6 +787,16 @@ pub fn cleanup_redundant_vietnamese_layouts() {
         #[link(name = "advapi32")]
         extern "system" {
             fn RegDeleteValueW(hKey: HKEY, lpValueName: *const u16) -> i32;
+            fn RegEnumValueW(
+                hKey: HKEY,
+                dwIndex: u32,
+                lpValueName: *mut u16,
+                lpcchValueName: *mut u32,
+                lpReserved: *mut u32,
+                lpType: *mut u32,
+                lpData: *mut u8,
+                lpcbData: *mut u32,
+            ) -> i32;
         }
         #[link(name = "user32")]
         extern "system" {
@@ -801,10 +811,259 @@ pub fn cleanup_redundant_vietnamese_layouts() {
             }
             RegCloseKey(hsub);
         }
+
+        let mut hpreload: HKEY = std::ptr::null_mut();
+        let preload_path = to_wide("Keyboard Layout\\Preload\0");
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            preload_path.as_ptr(),
+            0,
+            KEY_READ | 0x0002,
+            &mut hpreload,
+        ) == 0
+            && !hpreload.is_null()
+        {
+            let mut to_delete: Vec<Vec<u16>> = Vec::new();
+            let mut idx = 0u32;
+            loop {
+                let mut name_buf = [0u16; 64];
+                let mut name_len = name_buf.len() as u32;
+                let mut val_type = 0u32;
+                let mut data_buf = [0u16; 64];
+                let mut data_bytes = (data_buf.len() * 2) as u32;
+                let rc = RegEnumValueW(
+                    hpreload,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    &mut val_type,
+                    data_buf.as_mut_ptr().cast(),
+                    &mut data_bytes,
+                );
+                if rc != 0 {
+                    break;
+                }
+                idx += 1;
+                if val_type == 1 /* REG_SZ */ {
+                    let s_len = data_buf.iter().position(|&c| c == 0).unwrap_or(data_buf.len());
+                    let val = String::from_utf16_lossy(&data_buf[..s_len]).to_ascii_lowercase();
+                    if val == "0000042a" || val == "d001042a" {
+                        to_delete.push(name_buf[..=name_len as usize].to_vec());
+                    }
+                }
+            }
+            for name in to_delete {
+                let _ = RegDeleteValueW(hpreload, name.as_ptr());
+            }
+            RegCloseKey(hpreload);
+        }
+
+        let mut hvi: HKEY = std::ptr::null_mut();
+        let vi_path = to_wide("Control Panel\\International\\User Profile\\vi\0");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, vi_path.as_ptr(), 0, 0x0002, &mut hvi) == 0 && !hvi.is_null() {
+            for name in ["042A:00000409\0", "042A:0000042A\0", "042a:00000409\0", "042a:0000042a\0"] {
+                let w = to_wide(name);
+                let _ = RegDeleteValueW(hvi, w.as_ptr());
+            }
+            RegCloseKey(hvi);
+        }
+
         for hkl_val in [0x0409_042Ausize, 0x042A_042Ausize, 0xD001_042Ausize, 0xF001_042Ausize] {
             let _ = UnloadKeyboardLayout(hkl_val as *mut c_void);
         }
     }
+}
+
+/// After unregistering VietFlow TSF, remove the auto-added `vi` language entry from
+/// `Control Panel\International\User Profile` if no other Vietnamese TIPs remain
+/// and the user has at least one other language (e.g. `en-US`), preventing a stuck
+/// unremovable `VIE - US keyboard` entry in `Win + Space`.
+unsafe fn remove_vietnamese_profile_if_empty() {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegEnumValueW(
+            hKey: HKEY,
+            dwIndex: u32,
+            lpValueName: *mut u16,
+            lpcchValueName: *mut u32,
+            lpReserved: *mut u32,
+            lpType: *mut u32,
+            lpData: *mut u8,
+            lpcbData: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hKey: HKEY,
+            lpValueName: *const u16,
+            reserved: u32,
+            dwType: u32,
+            lpData: *const u8,
+            cbData: u32,
+        ) -> i32;
+    }
+
+    let mut has_other_tips = false;
+    let mut hvi: HKEY = std::ptr::null_mut();
+    let vi_path = to_wide("Control Panel\\International\\User Profile\\vi\0");
+    if RegOpenKeyExW(HKEY_CURRENT_USER, vi_path.as_ptr(), 0, KEY_READ, &mut hvi) == 0 && !hvi.is_null() {
+        let mut idx = 0u32;
+        loop {
+            let mut name_buf = [0u16; 128];
+            let mut name_len = name_buf.len() as u32;
+            let rc = RegEnumValueW(
+                hvi,
+                idx,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if rc != 0 {
+                break;
+            }
+            idx += 1;
+            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]).to_ascii_lowercase();
+            if name != "cachedlanguagename" && !name.is_empty() {
+                has_other_tips = true;
+                break;
+            }
+        }
+        RegCloseKey(hvi);
+    }
+
+    if has_other_tips {
+        return;
+    }
+
+    let mut hprof: HKEY = std::ptr::null_mut();
+    let prof_path = to_wide("Control Panel\\International\\User Profile\0");
+    if RegOpenKeyExW(
+        HKEY_CURRENT_USER,
+        prof_path.as_ptr(),
+        0,
+        KEY_READ | 0x0002,
+        &mut hprof,
+    ) == 0
+        && !hprof.is_null()
+    {
+        let langs_name = to_wide("Languages\0");
+        let mut val_type = 0u32;
+        let mut buf = [0u16; 512];
+        let mut bytes = (buf.len() * 2) as u32;
+        if windows_sys::Win32::System::Registry::RegQueryValueExW(
+            hprof,
+            langs_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut val_type,
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        ) == 0
+            && val_type == 7
+        /* REG_MULTI_SZ */
+        {
+            let units = (bytes as usize) / 2;
+            let mut langs: Vec<String> = Vec::new();
+            let mut start = 0usize;
+            for i in 0..units {
+                if buf[i] == 0 {
+                    if i > start {
+                        langs.push(String::from_utf16_lossy(&buf[start..i]));
+                    }
+                    start = i + 1;
+                }
+            }
+            let filtered: Vec<String> = langs
+                .into_iter()
+                .filter(|l| !l.eq_ignore_ascii_case("vi") && !l.eq_ignore_ascii_case("vi-vn"))
+                .collect();
+            if !filtered.is_empty() {
+                let mut multi: Vec<u16> = Vec::new();
+                for l in &filtered {
+                    multi.extend(l.encode_utf16());
+                    multi.push(0);
+                }
+                multi.push(0);
+                let _ = RegSetValueExW(
+                    hprof,
+                    langs_name.as_ptr(),
+                    0,
+                    7,
+                    multi.as_ptr().cast(),
+                    (multi.len() * 2) as u32,
+                );
+                delete_hkcu_tree("Control Panel\\International\\User Profile\\vi");
+            }
+        }
+        RegCloseKey(hprof);
+    }
+}
+
+fn run_hidden_powershell(script: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+/// Ensures Windows `WinUserLanguageList` has `vi` configured with ONLY VietFlow TSF
+/// (plus any other third-party TIPs), stripping auto-added `042A:00000409` / `042A:0000042A`.
+fn sync_win_user_language_list_on_register() {
+    let tip = format!("042A:{CLSID_STR}{PROFILE_STR}");
+    let script = format!(
+        "$tip = '{tip}'; \
+         $list = Get-WinUserLanguageList; \
+         $vi = $list | Where-Object {{ $_.LanguageTag -match '^vi(-|$)' }} | Select-Object -First 1; \
+         if ($null -eq $vi) {{ \
+             $vi = New-WinUserLanguageList 'vi' | Select-Object -First 1; \
+             if ($null -ne $vi) {{ $vi.InputMethodTips.Clear(); $vi.InputMethodTips.Add($tip); $list.Add($vi) }} \
+         }} else {{ \
+             $kept = @($vi.InputMethodTips | Where-Object {{ $_ -notmatch '^042[aA]:00000409$' -and $_ -notmatch '^042[aA]:0000042[aA]$' -and $_ -ne $tip }}); \
+             $vi.InputMethodTips.Clear(); \
+             $vi.InputMethodTips.Add($tip); \
+             foreach ($k in $kept) {{ $vi.InputMethodTips.Add($k) }} \
+         }}; \
+         if ($list.Count -gt 0) {{ Set-WinUserLanguageList $list -Force }}"
+    );
+    run_hidden_powershell(&script);
+}
+
+/// Removes VietFlow TSF and plain `042A:00000409` / `042A:0000042A` layouts from
+/// `WinUserLanguageList`, dropping `vi` altogether when no other TIPs remain and
+/// at least one other language exists so `Win + Space` updates immediately.
+fn sync_win_user_language_list_on_unregister() {
+    let script = format!(
+        "$list = Get-WinUserLanguageList; \
+         $kept = New-Object 'System.Collections.Generic.List[Microsoft.InternationalSettings.Commands.WinUserLanguage]'; \
+         foreach ($lang in $list) {{ \
+             if ($lang.LanguageTag -match '^vi(-|$)') {{ \
+                 $tips = @($lang.InputMethodTips | Where-Object {{ \
+                     $_ -notmatch '^042[aA]:00000409$' -and \
+                     $_ -notmatch '^042[aA]:0000042[aA]$' -and \
+                     $_ -notmatch ('^042[aA]:' + [regex]::Escape('{CLSID_STR}')) -and \
+                     $_ -notmatch ('^042[aA]:' + [regex]::Escape('{LEGACY_CLSID_STR}')) \
+                 }}); \
+                 if ($tips.Count -eq 0) {{ continue }}; \
+                 $lang.InputMethodTips.Clear(); \
+                 foreach ($t in $tips) {{ $lang.InputMethodTips.Add($t) }} \
+             }}; \
+             $kept.Add($lang) \
+         }}; \
+         if ($kept.Count -gt 0 -and $kept.Count -ne $list.Count) {{ Set-WinUserLanguageList $kept -Force }}"
+    );
+    run_hidden_powershell(&script);
 }
 
 /// Registers the VietFlow TSF in-process COM DLL via regsvr32 with elevation.
@@ -839,6 +1098,7 @@ pub fn register_tsf() -> Result<(), String> {
     call_install_layout_or_tip(&format!("0409:{CLSID_STR}{PROFILE_STR}"), true);
     call_install_layout_or_tip(&format!("042A:{CLSID_STR}{PROFILE_STR}"), false);
     cleanup_redundant_vietnamese_layouts();
+    sync_win_user_language_list_on_register();
 
     Ok(())
 }
@@ -905,6 +1165,14 @@ pub fn unregister_tsf() -> Result<(), String> {
     if let Some(dll) = tsf_dll_path() {
         let params = format!("/u /s \"{}\"", dll.to_string_lossy());
         let _ = run_elevated_wait("regsvr32.exe", &params);
+    }
+
+    // 4. Clean up any auto-spawned VIE - US / VIE - Vietnamese layouts and empty `vi` User Profile
+    // after regsvr32 /u so UnregisterServer's InstallLayoutOrTip calls cannot re-populate them.
+    cleanup_redundant_vietnamese_layouts();
+    sync_win_user_language_list_on_unregister();
+    unsafe {
+        remove_vietnamese_profile_if_empty();
     }
 
     Ok(())

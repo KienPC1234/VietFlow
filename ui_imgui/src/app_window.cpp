@@ -24,9 +24,9 @@ static bool                    g_compact_mode = true;
 static int                     g_active_ui_theme = 0;
 
 static constexpr float COMPACT_WIN_W = 560.0f;
-static constexpr float COMPACT_WIN_H = 518.0f;
+static constexpr float COMPACT_WIN_H = 460.0f;
 static constexpr float COMPACT_MIN_W = 530.0f;
-static constexpr float COMPACT_MIN_H = 504.0f;
+static constexpr float COMPACT_MIN_H = 446.0f;
 
 static constexpr float EXPANDED_WIN_W = 940.0f;
 static constexpr float EXPANDED_WIN_H = 650.0f;
