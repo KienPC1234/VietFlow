@@ -4,6 +4,19 @@ Mọi thay đổi đáng chú ý của VietFlow được ghi ở đây.
 Định dạng dựa trên [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/),
 phiên bản theo [Semantic Versioning](https://semver.org/lang/vi/).
 
+## [0.1.7] - 2026-11-30 (0.1.6 Hotfix 1)
+
+### Changed
+
+- **Tinh gọn giao diện Compact UI**: Thu gọn cụm Bảng mã, Kiểu gõ, Phím chuyển sang bên trái; bổ sung nút chuyển nhanh `V` / `E` cỡ lớn ở bên phải; chuyển nút đổi giao diện (Sáng / Tối / Tự động) thành biểu tượng Mặt trời / Mặt trăng nhỏ ở góc dưới bên phải khung Tính năng thông minh & Hệ thống và thu gọn chiều cao cửa sổ.
+
+### Fixed
+
+- **Sửa lỗi trôi giao diện sang phải ở chế độ Compact**: Reset `ImGuiStyle()` trước khi `ScaleAllSizes(dpi_scale)` trong `ApplyTheme` và dùng `GetWindowWidth()` thay `GetWindowContentRegionMax().x` kèm cờ `NoScrollbar` cho `##CompactBody`.
+- **Sửa lỗi kẹt layout `VIE - US` khi đăng ký / hủy đăng ký TSF**: Đồng bộ `WinUserLanguageList` (`Set-WinUserLanguageList -Force`) khi đăng ký và hủy đăng ký TSF, chạy bước dọn `Preload`, `Substitutes` và `User Profile\vi` sau `regsvr32 /u` để không để lại layout thừa trong `Win + Space`.
+- **Sửa lỗi gõ `luu7` / `luuw` ra `luư` thay vì `lưu` (VNI & Telex)**: Trong `apply_hook_all()`, khi gặp cặp `uu` liền kề trong cụm nguyên âm, gắn móc vào chữ `u` đầu tiên để tạo `ưu` (`lưu`, `Lưu`, `lứu`, `cửu`, `hữu`), và hoàn tác về `uu7` / `uuw` khi bấm lặp phím móc.
+- **Sửa lỗi xóa số cuối từ không bỏ dấu tiếp được (VNI & Telex)**: Bổ sung `'0'..='9'` vào `is_restorable_break_char()` để xóa số sau từ (`A2` -> Backspace -> `1`/`s`, hoặc `A 2` -> Backspace x2 -> `1`/`s`) mở lại được từ trước đó để bỏ dấu bình thường.
+
 ## [0.1.6] - 2026-11-29
 
 ### Added
