@@ -690,14 +690,26 @@ void UiManager::RenderCompact() {
     ImGui::BeginChild("##CompactBody", ImVec2(0.0f, -footer_reserve_h), false,
                       ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
-    // Top row: Brand + Expand button (theme icon moved to bottom-right corner)
+    // Top row: Brand + Language dropdown + Expand button (theme icon in bottom-right corner)
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(NF_KEYBOARD " VietFlow " VIETFLOW_VERSION);
 
     const char* expand_label = T(NF_COG " Mở rộng >>", NF_COG " Expand >>");
     const float expand_w = ImGui::CalcTextSize(expand_label).x + ImGui::GetStyle().FramePadding.x * 2.0f + Px(8.0f);
-    const float right_x = ImGui::GetWindowWidth() - expand_w;
+    const float lang_combo_w = Px(108.0f);
+    const float top_gap = Px(8.0f);
+    const float right_x = ImGui::GetWindowWidth() - expand_w - top_gap - lang_combo_w;
     ImGui::SameLine((std::max)(ImGui::GetCursorPosX() + Px(8.0f), right_x));
+    ImGui::SetNextItemWidth(lang_combo_w);
+    const char* compact_langs[] = { "Tiếng Việt", "English" };
+    if (ImGui::Combo("##CompactLangCombo", &config_.ui_language, compact_langs, IM_ARRAYSIZE(compact_langs))) {
+        SaveConfig();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", T("Ngôn ngữ giao diện & menu khay hệ thống.",
+                                  "UI & system tray context menu language."));
+    }
+    ImGui::SameLine(0.0f, top_gap);
     ImGui::PushStyleColor(ImGuiCol_Button, dark ? ImVec4(0.18f, 0.36f, 0.60f, 1.0f) : ImVec4(0.82f, 0.90f, 0.99f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, dark ? ImVec4(0.23f, 0.44f, 0.72f, 1.0f) : ImVec4(0.74f, 0.85f, 0.98f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, dark ? ImVec4(0.15f, 0.30f, 0.52f, 1.0f) : ImVec4(0.66f, 0.80f, 0.96f, 1.0f));
@@ -918,24 +930,9 @@ void UiManager::RenderCompact() {
             ImGui::EndTable();
         }
 
-        // Bottom-right corner: Language toggle (VI/EN) + Theme icon button (Sun / Moon / Auto)
+        // Bottom-right corner: Theme icon button (Sun / Moon / Auto)
         const float theme_btn_sz = Px(30.0f);
-        const float lang_btn_w = Px(34.0f);
         const ImVec2 card_pad = ImGui::GetStyle().WindowPadding;
-        ImGui::SetCursorPos(ImVec2(
-            ImGui::GetWindowWidth() - card_pad.x - theme_btn_sz - Px(6.0f) - lang_btn_w,
-            ImGui::GetWindowHeight() - card_pad.y - theme_btn_sz
-        ));
-        if (ImGui::Button(config_.ui_language == 1 ? "EN##CompactLangBtn" : "VI##CompactLangBtn",
-                          ImVec2(lang_btn_w, theme_btn_sz))) {
-            config_.ui_language = (config_.ui_language == 1) ? 0 : 1;
-            SaveConfig();
-        }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("%s", T("Ngôn ngữ: Tiếng Việt (Bấm để chuyển English)",
-                                      "Language: English (Click to switch Tiếng Việt)"));
-        }
-
         ImGui::SetCursorPos(ImVec2(
             ImGui::GetWindowWidth() - card_pad.x - theme_btn_sz,
             ImGui::GetWindowHeight() - card_pad.y - theme_btn_sz

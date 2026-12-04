@@ -8,7 +8,7 @@ phiên bản theo [Semantic Versioning](https://semver.org/lang/vi/).
 
 ### Added
 
-- **Hỗ trợ song ngữ Tiếng Việt / Tiếng Anh cho giao diện & menu khay hệ thống**: Bổ sung tùy chọn chuyển đổi ngôn ngữ `VI` / `EN` ngay ở chế độ Thu gọn, trong tab `Tổng quan` -> `Hệ thống`, và trong menu chuột phải ở khay hệ thống (`Ngôn ngữ / Language`).
+- **Hỗ trợ song ngữ Tiếng Việt / Tiếng Anh cho giao diện & menu khay hệ thống**: Bổ sung dropdown chọn ngôn ngữ `Tiếng Việt` / `English` ngay ở chế độ Thu gọn, trong tab `Tổng quan` -> `Hệ thống`, và trong menu chuột phải ở khay hệ thống (`Ngôn ngữ / Language`).
 - **Tự động tắt & cảnh báo cho kiểu gõ VNI**: Khi chuyển sang kiểu gõ VNI, tự động tắt `Tự chuyển E/V khi gõ` và `Tự chuyển E khi chơi game` (do VNI dùng phím số `1-9` nên không xung đột phím chữ hay `WASD`). Nếu người dùng bật lại, hiển thị hộp thoại cảnh báo giải thích và cho phép chọn `Giữ tắt (Khuyến nghị)` hoặc `Vẫn bật`.
 
 ### Changed
