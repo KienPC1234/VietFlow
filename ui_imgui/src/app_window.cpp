@@ -29,9 +29,9 @@ static constexpr float COMPACT_MIN_W = 530.0f;
 static constexpr float COMPACT_MIN_H = 446.0f;
 
 static constexpr float EXPANDED_WIN_W = 940.0f;
-static constexpr float EXPANDED_WIN_H = 650.0f;
+static constexpr float EXPANDED_WIN_H = 705.0f;
 static constexpr float EXPANDED_MIN_W = 780.0f;
-static constexpr float EXPANDED_MIN_H = 560.0f;
+static constexpr float EXPANDED_MIN_H = 640.0f;
 
 static UINT QueryWindowDpiOrDefault(HWND hwnd) {
     HMODULE hUser32 = GetModuleHandleW(L"user32.dll");

@@ -192,6 +192,7 @@ bool Config::Load(const std::string& custom_path, bool use_backup) {
         notification_sound = j.value("notification_sound", notification_sound);
         compact_mode = j.value("compact_mode", compact_mode);
         ui_theme = j.value("ui_theme", ui_theme);
+        ui_language = j.value("ui_language", ui_language);
         suppress_ime_conflict_warning = j.value("suppress_ime_conflict_warning", suppress_ime_conflict_warning);
         use_tsf = j.value("use_tsf", use_tsf);
         typing_timeout_ms = j.value("typing_timeout_ms", typing_timeout_ms);
@@ -264,6 +265,7 @@ bool Config::Load(const std::string& custom_path, bool use_backup) {
         method = (method >= 0 && method <= 5) ? method : 0;
         charset = std::clamp(charset, 0, 3);
         ui_theme = std::clamp(ui_theme, 0, 2);
+        ui_language = std::clamp(ui_language, 0, 1);
         typing_timeout_ms = std::clamp<uint64_t>(typing_timeout_ms, 0, 10000);
         for (auto& entry : app_profiles) {
             AppProfile& profile = entry.second;
@@ -312,6 +314,7 @@ bool Config::Save(const std::string& custom_path) const {
         j["notification_sound"] = notification_sound;
         j["compact_mode"] = compact_mode;
         j["ui_theme"] = ui_theme;
+        j["ui_language"] = ui_language;
         j["suppress_ime_conflict_warning"] = suppress_ime_conflict_warning;
         j["use_tsf"] = use_tsf;
         j["typing_timeout_ms"] = typing_timeout_ms;

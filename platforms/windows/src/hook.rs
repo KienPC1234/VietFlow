@@ -1718,6 +1718,25 @@ pub unsafe extern "system" fn low_level_keyboard_proc(
 
     // Reset keys: Esc, Enter, Tab, Navigation (PageUp, PageDown, End, Home, Arrows), Delete
     if is_key_down && matches!(vk, VK_ESCAPE | VK_RETURN | VK_TAB | 0x21..=0x28 | 0x2E) {
+        if matches!(vk, VK_RETURN | VK_TAB)
+            && !state.ctrl_pressed
+            && !state.alt_pressed
+            && !state.win_pressed
+            && !state.engine.is_empty()
+        {
+            let break_ch = if vk == VK_RETURN { '\n' } else { '\t' };
+            let now_ms = get_tick_count_64();
+            let (backspaces, text) = state.engine.process_key_with_time(break_ch, now_ms);
+            state.macro_buffer.clear();
+            if vk == VK_RETURN {
+                state.game_detector.reset();
+            }
+            if backspaces > 0 && state.send_engine_output(backspaces, &text) {
+                return 1;
+            }
+            state.engine.reset();
+            return CallNextHookEx(null_mut(), n_code, w_param, l_param);
+        }
         state.engine.reset();
         state.macro_buffer.clear();
         if vk == VK_RETURN {

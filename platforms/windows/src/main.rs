@@ -480,6 +480,8 @@ fn main() {
     if crate::tsf::is_tsf_mode_active() {
         let config = AppConfig::load();
         crate::tsf::sync_tsf_config(&config, true);
+    } else {
+        crate::tsf::cleanup_orphaned_vietnamese_remnants_if_unregistered();
     }
 
     unsafe {
@@ -571,7 +573,15 @@ fn main() {
             );
             crate::tsf::cleanup_redundant_vietnamese_layouts();
         }
-        let mut tray = TrayIcon::new(hwnd, icon_v, icon_e, icon_app, icon_tsf, is_tsf_mode);
+        let mut tray = TrayIcon::new(
+            hwnd,
+            icon_v,
+            icon_e,
+            icon_app,
+            icon_tsf,
+            is_tsf_mode,
+            config.ui_language,
+        );
         tray.update_status(config.enabled);
 
         TRAY_PTR = &mut tray;
@@ -629,6 +639,7 @@ unsafe extern "system" fn wnd_proc(
                                 &state.config.hotkey_settings,
                                 crate::tsf::is_tsf_dll_present(),
                                 crate::tsf::is_tsf_registered(),
+                                state.config.ui_language,
                             );
                         }
                     }
@@ -811,6 +822,20 @@ unsafe extern "system" fn wnd_proc(
                 IDM_ABOUT => {
                     crate::updater::show_about_dialog();
                 }
+                IDM_LANG_VI | IDM_LANG_EN => {
+                    let lang = if id == IDM_LANG_EN { 1 } else { 0 };
+                    if let Ok(mut lock) = STATE.lock() {
+                        if let Some(state) = lock.as_mut() {
+                            state.config.ui_language = lang;
+                            let effective = state.effective_enabled();
+                            state.config.save();
+                            if !TRAY_PTR.is_null() {
+                                (*TRAY_PTR).ui_language = lang;
+                                (*TRAY_PTR).update_status(effective);
+                            }
+                        }
+                    }
+                }
                 IDM_TSF_REGISTER => {
                     if crate::tsf::is_tsf_dll_present() {
                         let is_reg = crate::tsf::is_tsf_registered();
@@ -925,6 +950,7 @@ unsafe fn reload_runtime_config(_hwnd: HWND) {
             .ok()
             .and_then(|lock| lock.as_ref().map(|s| s.effective_enabled()))
             .unwrap_or(config.enabled);
+        (*TRAY_PTR).ui_language = config.ui_language;
         (*TRAY_PTR).update_status(effective);
     }
     apply_config(config);

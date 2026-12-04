@@ -62,6 +62,7 @@ struct CommittedWord {
     display_shadow: Vec<char>,
     temp_disabled: bool,
     restored_from_phonotactics: bool,
+    last_tone_raw_idx: Option<usize>,
     trailing_breaks: Vec<char>,
 }
 
@@ -70,7 +71,7 @@ const MAX_TRAILING_BREAKS: usize = 16;
 
 #[inline]
 fn is_restorable_break_char(c: char) -> bool {
-    matches!(c, ' ' | ',' | '.' | ';' | ':' | '!' | '?' | '0'..='9')
+    !c.is_control()
 }
 
 pub struct VietFlowEngine {
@@ -92,6 +93,7 @@ pub struct VietFlowEngine {
     last_key_time_ms: u64,
     pub temp_disabled: bool,
     restored_from_phonotactics: bool,
+    last_tone_raw_idx: Option<usize>,
     word_history: Vec<CommittedWord>,
     reopened_preedit: KeyText,
     pub lookback: crate::autoswitch::LookbackBuffer,
@@ -124,6 +126,7 @@ impl VietFlowEngine {
             last_key_time_ms: 0,
             temp_disabled: false,
             restored_from_phonotactics: false,
+            last_tone_raw_idx: None,
             word_history: Vec::with_capacity(MAX_WORD_HISTORY),
             reopened_preedit: KeyText::new(),
             lookback: crate::autoswitch::LookbackBuffer::new(),
@@ -164,6 +167,7 @@ impl VietFlowEngine {
             display_shadow: shadow,
             temp_disabled: self.temp_disabled,
             restored_from_phonotactics: self.restored_from_phonotactics,
+            last_tone_raw_idx: self.last_tone_raw_idx,
             trailing_breaks: vec![break_char],
         });
     }
@@ -201,6 +205,7 @@ impl VietFlowEngine {
             self.display_shadow = committed.display_shadow;
             self.temp_disabled = committed.temp_disabled;
             self.restored_from_phonotactics = committed.restored_from_phonotactics;
+            self.last_tone_raw_idx = committed.last_tone_raw_idx;
             self.reopened_preedit = self.current_preedit_key_text();
         }
         true
@@ -340,7 +345,8 @@ impl VietFlowEngine {
             let is_english_keyword = !is_slang && self.matches_english_keyword(raw_lower.as_str());
 
             if should_switch || is_english_keyword {
-                let is_already_raw = display_word.as_str() == raw_word.as_str();
+                let is_already_raw =
+                    display_word.as_str() == raw_word.as_str() && !self.restored_from_phonotactics;
                 self.auto_switch_requested = if is_already_raw { None } else { Some(false) };
                 self.lookback
                     .push_word(raw_word.as_str(), raw_word.as_str(), true);
@@ -364,15 +370,15 @@ impl VietFlowEngine {
 
         // 3. Spell-check & English auto-restore on invalid Vietnamese syllable
         let is_slang = crate::autoswitch::is_vietnamese_abbrev_or_slang(raw_lower.as_str());
-        let should_restore = self.options.spell_check
-            && self.options.auto_non_vn_restore
-            && !self.buffer.is_empty()
+        let should_restore = !self.buffer.is_empty()
             && !self.ends_with_unapplied_vni_digit()
             && (self.matches_english_keyword(raw_lower.as_str())
-                || (is_slang && display_word.as_str() != raw_word.as_str())
-                || (!self.temp_disabled
-                    && self.has_any_vietnamese_mark()
-                    && !self.is_valid_vietnamese_word()));
+                || (self.options.spell_check
+                    && self.options.auto_non_vn_restore
+                    && ((is_slang && display_word.as_str() != raw_word.as_str())
+                        || (!self.temp_disabled
+                            && self.has_any_vietnamese_mark()
+                            && !self.is_valid_vietnamese_word()))));
 
         if should_restore {
             self.word_history.clear();
@@ -501,6 +507,7 @@ impl VietFlowEngine {
         self.display_shadow.clear();
         self.temp_disabled = false;
         self.restored_from_phonotactics = false;
+        self.last_tone_raw_idx = None;
         self.reopened_preedit = KeyText::new();
         self.pending_doubled_fix = false;
     }
@@ -654,6 +661,20 @@ impl VietFlowEngine {
     /// tone mark, vowel/consonant modifier, lone-w, or subsequent letter).
     /// Returns `None` when `c` breaks the syllable.
     fn try_process_in_word_key(&mut self, c: char) -> Option<(usize, KeyText)> {
+        let (bk, out) = self.try_process_in_word_key_inner(c)?;
+        if !self.temp_disabled
+            && self.has_any_vietnamese_mark()
+            && self.matches_raw_english_keyword()
+            && !self.has_valid_vn_syllable_phonotactics()
+        {
+            let os_display_len = (self.display_len + bk).saturating_sub(out.chars().count());
+            self.display_len = os_display_len;
+            return Some(self.restore_raw_buffer_with_new_char(c));
+        }
+        Some((bk, out))
+    }
+
+    fn try_process_in_word_key_inner(&mut self, c: char) -> Option<(usize, KeyText)> {
         if self.options.method == InputMethod::Telex && !self.temp_disabled {
             if let Some(res) = self.try_bracket_shortcut(c) {
                 return Some(res);
@@ -673,7 +694,19 @@ impl VietFlowEngine {
         let tone_key = get_tone_key(c, self.options.method);
         if tone_key != ToneKeyType::None {
             if let Some(res) = self.try_apply_tone(tone_key, c) {
-                self.raw_chars.push(c);
+                if c.is_ascii_digit() {
+                    if !self.temp_disabled {
+                        if let Some(idx) = self.last_tone_raw_idx.take() {
+                            if idx < self.raw_chars.len() && self.raw_chars[idx].is_ascii_digit() {
+                                self.raw_chars.remove(idx);
+                            }
+                        }
+                        self.last_tone_raw_idx = Some(self.raw_chars.len());
+                        self.raw_chars.push(c);
+                    }
+                } else {
+                    self.raw_chars.push(c);
+                }
                 return Some(res);
             }
         }
@@ -996,7 +1029,7 @@ impl VietFlowEngine {
         matches!(to_lower_ascii(c), 'a' | 'e' | 'o' | 'd')
     }
 
-    fn try_apply_tone(&mut self, tone_key: ToneKeyType, _raw_key: char) -> Option<(usize, KeyText)> {
+    fn try_apply_tone(&mut self, tone_key: ToneKeyType, raw_key: char) -> Option<(usize, KeyText)> {
         let vowel_count = self.vowel_count;
         if vowel_count == 0 || self.word_form == WordForm::NonVn {
             return None;
@@ -1022,6 +1055,15 @@ impl VietFlowEngine {
 
         // Tone removal key ('z' or '0')
         if new_tone == VnLexiTone::None {
+            if raw_key.is_ascii_digit() {
+                let has_tone = self.current_tone != VnLexiTone::None
+                    || self.buffer[first_vowel..=last_vowel]
+                        .iter()
+                        .any(|s| s.tone != VnLexiTone::None);
+                if !has_tone {
+                    return None;
+                }
+            }
             self.current_tone = VnLexiTone::None;
             for i in 0..vowel_count {
                 self.buffer[first_vowel + i].tone = VnLexiTone::None;
@@ -1063,6 +1105,14 @@ impl VietFlowEngine {
             if self.options.auto_switch_by_typing {
                 self.pending_doubled_fix = true;
                 self.auto_switch_requested = Some(false);
+            }
+            if raw_key.is_ascii_digit() {
+                if let Some(idx) = self.last_tone_raw_idx.take() {
+                    if idx < self.raw_chars.len() && self.raw_chars[idx].is_ascii_digit() {
+                        self.raw_chars.remove(idx);
+                    }
+                }
+                self.raw_chars.push(raw_key);
             }
             let backspaces = self.display_len;
             let mut out = KeyText::new();
@@ -1351,6 +1401,7 @@ impl VietFlowEngine {
                                 _ => slot.lexi,
                             };
                             slot.modified = true;
+                            self.clear_other_hook_or_breve(vowel_start, i);
                             self.refresh_tone_position();
                             return Some(self.rebuild_current_word());
                         }
@@ -1366,11 +1417,13 @@ impl VietFlowEngine {
                             if slot.modified && matches!(slot.lexi, VnLexiName::ah | VnLexiName::Ah) {
                                 slot.lexi = if slot.is_upper { VnLexiName::A } else { VnLexiName::a };
                                 slot.modified = false;
+                                self.temp_disabled = true;
                                 self.buffer.push(Slot::new(raw_key));
                                 return Some(self.rebuild_current_word());
                             }
                             slot.lexi = if slot.is_upper { VnLexiName::Ah } else { VnLexiName::ah };
                             slot.modified = true;
+                            self.clear_other_circumflex_or_hook(vowel_start, i);
                             self.refresh_tone_position();
                             return Some(self.rebuild_current_word());
                         }
@@ -1403,6 +1456,70 @@ impl VietFlowEngine {
         None
     }
 
+    fn clear_other_vowel_marks(
+        &mut self,
+        vowel_start: usize,
+        keep_idx: usize,
+        predicate: impl Fn(VnLexiName) -> bool,
+    ) {
+        for j in vowel_start..self.buffer.len() {
+            if j != keep_idx && predicate(self.buffer[j].lexi) {
+                let other = &mut self.buffer[j];
+                let plain = iso_to_vn_lexi(to_lower_ascii(other.raw_char));
+                other.lexi = if other.is_upper { plain.to_upper() } else { plain };
+                other.modified = false;
+            }
+        }
+    }
+
+    fn clear_other_hook_or_breve(&mut self, vowel_start: usize, keep_idx: usize) {
+        self.clear_other_vowel_marks(vowel_start, keep_idx, |lexi| {
+            matches!(
+                lexi,
+                VnLexiName::ah
+                    | VnLexiName::Ah
+                    | VnLexiName::oh
+                    | VnLexiName::Oh
+                    | VnLexiName::uh
+                    | VnLexiName::Uh
+            )
+        });
+    }
+
+    fn clear_other_circumflex_or_hook(&mut self, vowel_start: usize, keep_idx: usize) {
+        self.clear_other_vowel_marks(vowel_start, keep_idx, |lexi| {
+            matches!(
+                lexi,
+                VnLexiName::ar
+                    | VnLexiName::Ar
+                    | VnLexiName::er
+                    | VnLexiName::Er
+                    | VnLexiName::or
+                    | VnLexiName::Or
+                    | VnLexiName::oh
+                    | VnLexiName::Oh
+                    | VnLexiName::uh
+                    | VnLexiName::Uh
+            )
+        });
+    }
+
+    fn clear_other_circumflex_or_breve(&mut self, vowel_start: usize, keep_idx: usize) {
+        self.clear_other_vowel_marks(vowel_start, keep_idx, |lexi| {
+            matches!(
+                lexi,
+                VnLexiName::ah
+                    | VnLexiName::Ah
+                    | VnLexiName::ar
+                    | VnLexiName::Ar
+                    | VnLexiName::er
+                    | VnLexiName::Er
+                    | VnLexiName::or
+                    | VnLexiName::Or
+            )
+        });
+    }
+
     fn apply_hook_all(&mut self, raw_key: char) -> Option<(usize, KeyText)> {
         let vowel_start = self.get_vowel_start();
         let mut u_idx = None;
@@ -1415,6 +1532,7 @@ impl VietFlowEngine {
                 o_idx = None;
             } else if ch == 'o' && u_idx.is_some() && Some(i) == u_idx.map(|idx| idx + 1) {
                 o_idx = Some(i);
+                break;
             }
         }
 
@@ -1474,20 +1592,17 @@ impl VietFlowEngine {
             return Some(self.rebuild_current_word());
         }
 
-        // Check double 'w' undo: find modified vowel (last slot or with free marking)
+        // Check double 'w' / '7' undo: find modified vowel (last slot or with free marking).
+        // VNI '7' only applies/undoes Horn (ư, ơ), never Breve (ă).
+        let can_undo_breve = raw_key != '7';
         let last_buf_idx = self.buffer.len().saturating_sub(1);
         for i in (vowel_start..self.buffer.len()).rev() {
             let slot = &mut self.buffer[i];
             if slot.modified
-                && matches!(
+                && (matches!(
                     slot.lexi,
-                    VnLexiName::ah
-                        | VnLexiName::Ah
-                        | VnLexiName::oh
-                        | VnLexiName::Oh
-                        | VnLexiName::uh
-                        | VnLexiName::Uh
-                )
+                    VnLexiName::oh | VnLexiName::Oh | VnLexiName::uh | VnLexiName::Uh
+                ) || (can_undo_breve && matches!(slot.lexi, VnLexiName::ah | VnLexiName::Ah)))
             {
                 if !self.options.free_marking && i != last_buf_idx {
                     break;
@@ -1542,6 +1657,7 @@ impl VietFlowEngine {
                 let slot = &mut self.buffer[i];
                 slot.lexi = if slot.is_upper { VnLexiName::Oh } else { VnLexiName::oh };
                 slot.modified = true;
+                self.clear_other_circumflex_or_breve(vowel_start, i);
                 self.refresh_tone_position();
                 return Some(self.rebuild_current_word());
             } else if c == 'u' {
@@ -1564,6 +1680,7 @@ impl VietFlowEngine {
                 let slot = &mut self.buffer[target_idx];
                 slot.lexi = if slot.is_upper { VnLexiName::Uh } else { VnLexiName::uh };
                 slot.modified = true;
+                self.clear_other_circumflex_or_breve(vowel_start, target_idx);
                 self.refresh_tone_position();
                 return Some(self.rebuild_current_word());
             }
@@ -1664,7 +1781,8 @@ impl VietFlowEngine {
                 }
 
                 if should_switch || is_english_keyword {
-                    let is_already_raw = display_word.as_str() == raw_word.as_str();
+                    let is_already_raw = display_word.as_str() == raw_word.as_str()
+                        && !self.restored_from_phonotactics;
                     if is_already_raw {
                         self.auto_switch_requested = None;
                         self.lookback
@@ -1692,15 +1810,15 @@ impl VietFlowEngine {
                 .push_word(raw_word.as_str(), display_word.as_str(), false);
         }
 
-        let should_restore = self.options.spell_check
-            && self.options.auto_non_vn_restore
-            && !self.buffer.is_empty()
+        let should_restore = !self.buffer.is_empty()
             && !self.ends_with_unapplied_vni_digit()
             && (self.matches_english_keyword(raw_lower.as_str())
-                || (is_slang && display_word.as_str() != raw_word.as_str())
-                || (!self.temp_disabled
-                    && self.has_any_vietnamese_mark()
-                    && !self.is_valid_vietnamese_word()));
+                || (self.options.spell_check
+                    && self.options.auto_non_vn_restore
+                    && ((is_slang && display_word.as_str() != raw_word.as_str())
+                        || (!self.temp_disabled
+                            && self.has_any_vietnamese_mark()
+                            && !self.is_valid_vietnamese_word()))));
 
         if should_restore {
             // Restore raw keystrokes
@@ -1846,10 +1964,19 @@ impl VietFlowEngine {
     fn prune_raw_chars_for_popped_slot(&mut self, popped: &Slot, removed_tone: bool) {
         if let Some(pos) = self.raw_chars.iter().rposition(|&rc| rc == popped.raw_char) {
             self.raw_chars.remove(pos);
+            if let Some(idx) = self.last_tone_raw_idx {
+                if pos < idx {
+                    self.last_tone_raw_idx = Some(idx - 1);
+                } else if pos == idx {
+                    self.last_tone_raw_idx = None;
+                }
+            }
         } else {
             self.raw_chars.pop();
+            self.last_tone_raw_idx = None;
         }
         if removed_tone {
+            self.last_tone_raw_idx = None;
             if let Some(pos) = self
                 .raw_chars
                 .iter()
@@ -2177,6 +2304,13 @@ impl VietFlowEngine {
     }
 
     pub fn is_valid_vietnamese_word(&self) -> bool {
+        if self.matches_raw_english_keyword() {
+            return false;
+        }
+        self.has_valid_vn_syllable_phonotactics()
+    }
+
+    fn has_valid_vn_syllable_phonotactics(&self) -> bool {
         if self.buffer.is_empty() {
             return true;
         }
@@ -2186,10 +2320,6 @@ impl VietFlowEngine {
 
         if is_foreign_initial(self.buffer[0].raw_char, self.buffer[0].lexi, &self.options.foreign_initials)
         {
-            return false;
-        }
-
-        if self.matches_raw_english_keyword() {
             return false;
         }
 

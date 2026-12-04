@@ -4,6 +4,29 @@ Mọi thay đổi đáng chú ý của VietFlow được ghi ở đây.
 Định dạng dựa trên [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/),
 phiên bản theo [Semantic Versioning](https://semver.org/lang/vi/).
 
+## [0.1.8] - 2026-12-04
+
+### Added
+
+- **Hỗ trợ song ngữ Tiếng Việt / Tiếng Anh cho giao diện & menu khay hệ thống**: Bổ sung tùy chọn chuyển đổi ngôn ngữ `VI` / `EN` ngay ở chế độ Thu gọn, trong tab `Tổng quan` -> `Hệ thống`, và trong menu chuột phải ở khay hệ thống (`Ngôn ngữ / Language`).
+- **Tự động tắt & cảnh báo cho kiểu gõ VNI**: Khi chuyển sang kiểu gõ VNI, tự động tắt `Tự chuyển E/V khi gõ` và `Tự chuyển E khi chơi game` (do VNI dùng phím số `1-9` nên không xung đột phím chữ hay `WASD`). Nếu người dùng bật lại, hiển thị hộp thoại cảnh báo giải thích và cho phép chọn `Giữ tắt (Khuyến nghị)` hoặc `Vẫn bật`.
+
+### Changed
+
+- **Loại bỏ thanh cuộn thừa ở chế độ Mở rộng**: Tăng nhẹ chiều cao cửa sổ Mở rộng lên `705px` và thu gọn gợi ý phím tắt ở tab `Tổng quan` để toàn bộ nội dung vừa khít khung nhìn không cần thanh cuộn.
+
+### Fixed
+
+- **Khôi phục tức thì từ khóa tiếng Anh không phải âm tiết tiếng Việt (`server`, `sever`, `select`, `script`...)**: Kiểm tra `matches_raw_english_keyword()` ngay trong lúc gõ (không chờ tới Space) và tách khỏi điều kiện `spell_check`; đồng thời xử lý chốt/khôi phục từ khi nhấn `Enter` hoặc `Tab` trong Windows Hook thay vì reset bỏ qua.
+- **Sửa triệt để lỗi tự mọc lại `VIE - Vietnamese` sau khi khởi động lại máy**: Xóa thêm khóa `HKCU\Software\Microsoft\CTF\SortOrder\AssemblyItem\0x0000042a` và `CTF\Assemblies\0x0000042a` khi hủy đăng ký TSF để `ctfmon.exe` không tự nạp lại `0000042a` vào `Preload` sau reboot, kèm cơ chế tự dọn tàn tích mồ côi khi khởi động daemon.
+- **Sửa lỗi mất dấu khi xóa ký tự đặc biệt sau từ (`A@` + Backspace + `1` -> `Á`)**: Mở rộng `is_restorable_break_char()` cho mọi ký tự không phải điều khiển (`!c.is_control()`), giúp xóa `[ ] \ / < > { } = @ ...` mở lại được từ trước đó để bỏ dấu tiếp.
+- **Sửa các lỗi gõ VNI và hoàn tác dấu**:
+  - **Chuyển đổi giữa mũ (`6`), móc (`7`), trăng (`8`)**: Gỡ dấu móc/trăng trên các nguyên âm khác trong cùng vần khi áp dụng `6` (`Vượt` + `6` -> `Vuột` thay vì `vưột`), và tương tự khi chuyển sang `7` hoặc `8` (`mua78` -> `muă`, `mua87` -> `mưa`).
+  - **Vần `ươu` (`rượu`, `hươu`, `bướu`, `khướu`)**: Dừng tìm kiếm ngay khi gặp cặp `uo` liền kề để chữ `u` cuối không làm mất cặp `uo`, tránh ra `ruoư` khi bấm `7`.
+  - **Đổi thanh nhiều lần trước khi hoàn tác (`A1233` -> `A3`, `a161` -> `a61`)**: Thay thế chữ số thanh VNI cũ tại `last_tone_raw_idx` thay vì nối dồn toàn bộ số đã gõ trước đó.
+  - **Bấm lặp phím trăng `8` (`A888888888` -> `A88888888`)**: Bật `temp_disabled` khi hoàn tác `ă`, tránh lặp trạng thái `Ă` <-> `A8`.
+  - **Phím `0` khi chưa có thanh (`a0`, `v0`, `a100`)**: Chỉ xóa thanh khi âm tiết đang mang dấu; nếu không có thanh thì xuất thẳng ký tự `0`.
+
 ## [0.1.7] - 2026-11-30 (0.1.6 Hotfix 1)
 
 ### Changed

@@ -34,6 +34,7 @@ struct Config {
     bool notification_sound = false;
     bool compact_mode = true;
     int ui_theme = 0; // 0: System (Theo Windows), 1: Dark (Tối dịu mắt), 2: Light (Sáng rõ nét)
+    int ui_language = 0; // 0: Vietnamese, 1: English
     bool suppress_ime_conflict_warning = false;
     bool use_tsf = false;
     uint64_t typing_timeout_ms = 0;

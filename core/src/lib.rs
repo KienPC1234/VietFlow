@@ -343,12 +343,12 @@ mod tests {
         assert_eq!(engine.current_preedit_text(), "việt");
         assert_eq!(engine.finish_composition_on_break(' '), "việt");
 
-        // 2. English word auto-restore on break
-        for c in "word".chars() {
+        // 2. Invalid Vietnamese preedit auto-restore on break
+        for c in "worl".chars() {
             let _ = engine.process_key(c);
         }
-        assert_eq!(engine.current_preedit_text(), "ưởd");
-        assert_eq!(engine.finish_composition_on_break(' '), "word");
+        assert_eq!(engine.current_preedit_text(), "ưởl");
+        assert_eq!(engine.finish_composition_on_break(' '), "worl");
 
         // 3. Macro expansion on break
         for c in "vn".chars() {
@@ -1175,6 +1175,30 @@ mod tests {
     }
 
     #[test]
+    fn test_english_keywords_restore_immediately_and_without_spell_check() {
+        for spell_check in [true, false] {
+            let mut telex = VietFlowEngine::new(
+                EngineOptions {
+                    method: InputMethod::Telex,
+                    spell_check,
+                    auto_non_vn_restore: true,
+                    auto_switch_by_typing: false,
+                    ..Default::default()
+                },
+                CharsetId::Unicode,
+            );
+            // Immediate restore before Space/Enter/Tab
+            assert_eq!(process_string(&mut telex, "server"), "server");
+            telex.reset();
+            assert_eq!(process_string(&mut telex, "sever"), "sever");
+            telex.reset();
+            assert_eq!(process_string(&mut telex, "server\n"), "server\n");
+            telex.reset();
+            assert_eq!(process_string(&mut telex, "server\t"), "server\t");
+        }
+    }
+
+    #[test]
     fn test_vni_typo_backspace_resumes_tone_and_minimizes_cursor_jumps() {
         let mut vni = VietFlowEngine::new(
             EngineOptions {
@@ -1209,5 +1233,119 @@ mod tests {
         let (bs2, out2) = vni.process_key('2');
         assert_eq!(bs2, 2);
         assert_eq!(out2.as_str(), "àn");
+    }
+
+    #[test]
+    fn test_special_break_char_backspace_reopens_word_and_vni_tone_breve_undo() {
+        let mut vni = VietFlowEngine::new(
+            EngineOptions {
+                method: InputMethod::Vni,
+                ..Default::default()
+            },
+            CharsetId::Unicode,
+        );
+
+        // 1. Special break characters after word: deleting them reopens word for tone/mark
+        for brk in ['@', '[', ']', '\\', '/', '<', '>', '{', '}', '=', '+', '-', '_', '*', '&', '#'] {
+            vni.reset();
+            let seq = format!("A{}\x081", brk);
+            assert_eq!(process_string(&mut vni, &seq), "Á", "Failed VNI reopen for break '{brk}'");
+        }
+
+        // Also check Telex special break char reopen
+        let mut telex = VietFlowEngine::new(
+            EngineOptions {
+                method: InputMethod::Telex,
+                ..Default::default()
+            },
+            CharsetId::Unicode,
+        );
+        for brk in ['@', '\\', '/', '<', '>', '=', '+', '-', '_', '*', '&', '#'] {
+            telex.reset();
+            let seq = format!("A{}\x08s", brk);
+            assert_eq!(process_string(&mut telex, &seq), "Á", "Failed Telex reopen for break '{brk}'");
+        }
+
+        // 2. Changing VNI tone multiple times before double-key undo only outputs the last tone digit
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "A1233"), "A3");
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "toan1233"), "toan3");
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "A1011"), "A1");
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "A1\x08\x08"), ""); // sanity check
+
+        // 3. Repeated VNI breve key '8' after undo stays raw digits instead of toggling Ă <-> A8
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "A8"), "Ă");
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "A88"), "A8");
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "A888888888"), "A88888888");
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "a88888"), "a8888");
+        vni.reset();
+        assert_eq!(process_string(&mut vni, "ban88888"), "ban8888");
+    }
+
+    #[test]
+    fn test_vni_vowel_modify_overrides_and_edge_cases() {
+        let mut vni = VietFlowEngine::new(
+            EngineOptions {
+                method: InputMethod::Vni,
+                modern_style: true,
+                ..Default::default()
+            },
+            CharsetId::Unicode,
+        );
+
+        let cases = [
+            // Vượt -> gõ 6 (^) -> Vuột (không bị vưột)
+            ("Vuo7t56", "Vuột"),
+            ("Vu7o7t56", "Vuột"),
+            ("vuo7t56", "vuột"),
+            ("Vuot576", "Vuột"),
+            ("Vuot567", "Vượt"),
+            ("muo7i26", "muồi"),
+            ("tuo7i6", "tuôi"),
+            ("mua76", "muâ"),
+            // Breve <-> Horn <-> Circumflex mutual exclusion
+            ("mua78", "muă"),
+            ("mua87", "mưa"),
+            ("a68", "ă"),
+            ("a86", "â"),
+            // Triphthong ươu (rượu, hươu, bướu, khướu)
+            ("ruou75", "rượu"),
+            ("ruou57", "rượu"),
+            ("huou7", "hươu"),
+            ("buou71", "bướu"),
+            ("khuou71", "khướu"),
+            // qu + o + 7 -> quơ (u in qu is part of initial)
+            ("quo7", "quơ"),
+            ("quo73", "quở"),
+            // '0' only strips an existing tone; otherwise emits literal '0'
+            ("a0", "a0"),
+            ("v0", "v0"),
+            ("to0", "to0"),
+            ("a10", "a"),
+            ("a100", "a0"),
+            // VNI tone undo after intermediate modifier key
+            ("a161", "a61"),
+            // Repeated VNI modifier keys after undo stay raw digits
+            ("a66666", "a6666"),
+            ("o77777", "o7777"),
+            ("u77777", "u7777"),
+            ("d99999", "d9999"),
+        ];
+
+        for (input, expected) in cases {
+            vni.reset();
+            assert_eq!(
+                process_string(&mut vni, input),
+                expected,
+                "Failed VNI edge case for: {input}"
+            );
+        }
     }
 }

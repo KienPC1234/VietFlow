@@ -90,6 +90,9 @@ pub struct AppConfig {
     /// 0: System (follow Windows), 1: Dark, 2: Light.
     #[serde(default)]
     pub ui_theme: u8,
+    /// 0: Vietnamese, 1: English.
+    #[serde(default)]
+    pub ui_language: u8,
     #[serde(default)]
     pub suppress_ime_conflict_warning: bool,
     #[serde(default = "default_timeout")]
@@ -224,6 +227,7 @@ impl Default for AppConfig {
             notification_sound: false,
             compact_mode: true,
             ui_theme: 0,
+            ui_language: 0,
             suppress_ime_conflict_warning: false,
             typing_timeout_ms: default_timeout(),
             hotkey_mode: default_hotkey_mode(),

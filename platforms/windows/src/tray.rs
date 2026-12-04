@@ -29,6 +29,7 @@ pub struct TrayIcon {
     icon_app: HICON,
     icon_tsf: HICON,
     pub is_tsf_mode: bool,
+    pub ui_language: u8,
 }
 
 impl TrayIcon {
@@ -39,6 +40,7 @@ impl TrayIcon {
         icon_app: HICON,
         icon_tsf: HICON,
         is_tsf_mode: bool,
+        ui_language: u8,
     ) -> Self {
         let mut nid: NOTIFYICONDATAW = zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -48,10 +50,11 @@ impl TrayIcon {
         nid.uCallbackMessage = WM_TRAYICON;
         nid.hIcon = if is_tsf_mode { icon_tsf } else { icon_v };
 
+        let is_en = ui_language == 1;
         let tip = if is_tsf_mode {
-            "VietFlow - Cài đặt [TSF IME]\0"
+            if is_en { "VietFlow - Settings [TSF IME]\0" } else { "VietFlow - Cài đặt [TSF IME]\0" }
         } else {
-            "VietFlow - Bộ gõ tiếng Việt\0"
+            if is_en { "VietFlow - Vietnamese IME\0" } else { "VietFlow - Bộ gõ tiếng Việt\0" }
         };
         let mut tip_buf = [0u16; 128];
         for (i, c) in tip.encode_utf16().take(127).enumerate() {
@@ -73,6 +76,7 @@ impl TrayIcon {
             icon_app,
             icon_tsf,
             is_tsf_mode,
+            ui_language,
         }
     }
 
@@ -114,9 +118,14 @@ impl TrayIcon {
     }
 
     pub unsafe fn update_status(&mut self, is_vietnamese: bool) {
+        let is_en = self.ui_language == 1;
         if self.is_tsf_mode {
             self.nid.hIcon = self.icon_tsf;
-            let tip_str = "VietFlow - Cài đặt [TSF IME]\0";
+            let tip_str = if is_en {
+                "VietFlow - Settings [TSF IME]\0"
+            } else {
+                "VietFlow - Cài đặt [TSF IME]\0"
+            };
             let mut tip_buf = [0u16; 128];
             for (i, c) in tip_str.encode_utf16().take(127).enumerate() {
                 tip_buf[i] = c;
@@ -129,7 +138,7 @@ impl TrayIcon {
         } else {
             self.nid.hIcon = if is_vietnamese { self.icon_v } else { self.icon_e };
             let tip_str = if is_vietnamese {
-                "VietFlow - Tiếng Việt [V]\0"
+                if is_en { "VietFlow - Vietnamese [V]\0" } else { "VietFlow - Tiếng Việt [V]\0" }
             } else {
                 "VietFlow - English [E]\0"
             };
@@ -159,7 +168,10 @@ impl TrayIcon {
         hotkey_settings: &str,
         tsf_present: bool,
         tsf_registered: bool,
+        ui_language: u8,
     ) {
+        let is_en = ui_language == 1;
+        let tr = |vi: &'static str, en: &'static str| if is_en { en } else { vi };
         let hmenu = CreatePopupMenu();
         let hmenu_method = CreatePopupMenu();
         let hmenu_charset = CreatePopupMenu();
@@ -188,13 +200,23 @@ impl TrayIcon {
                 hmenu,
                 MF_STRING,
                 IDM_SETTINGS,
-                to_wide("Bảng điều khiển VietFlow [TSF IME]").as_ptr(),
+                to_wide(tr(
+                    "Bảng điều khiển VietFlow [TSF IME]",
+                    "VietFlow Control Panel [TSF IME]",
+                ))
+                .as_ptr(),
             );
         } else {
             let toggle_text = if is_vietnamese {
-                to_wide(&format!("Chuyển sang English [{hotkey_label}]"))
+                to_wide(&format!(
+                    "{} [{hotkey_label}]",
+                    tr("Chuyển sang English", "Switch to English")
+                ))
             } else {
-                to_wide(&format!("Chuyển sang Tiếng Việt [{hotkey_label}]"))
+                to_wide(&format!(
+                    "{} [{hotkey_label}]",
+                    tr("Chuyển sang Tiếng Việt", "Switch to Vietnamese")
+                ))
             };
             AppendMenuW(hmenu, MF_STRING, IDM_TOGGLE, toggle_text.as_ptr());
         }
@@ -223,13 +245,13 @@ impl TrayIcon {
             hmenu_method,
             MF_STRING | check_flag(method == 3),
             IDM_METHOD_SIMPLE_TELEX,
-            to_wide("Telex đơn giản").as_ptr(),
+            to_wide(tr("Telex đơn giản", "Simple Telex")).as_ptr(),
         );
         AppendMenuW(
             hmenu_method,
             MF_STRING | check_flag(method == 4),
             IDM_METHOD_SIMPLE_TELEX2,
-            to_wide("Telex đơn giản 2").as_ptr(),
+            to_wide(tr("Telex đơn giản 2", "Simple Telex 2")).as_ptr(),
         );
         AppendMenuW(
             hmenu_method,
@@ -241,7 +263,7 @@ impl TrayIcon {
             hmenu,
             MF_POPUP,
             hmenu_method as usize,
-            to_wide("Kiểu gõ").as_ptr(),
+            to_wide(tr("Kiểu gõ", "Input Method")).as_ptr(),
         );
 
         // Charset submenu
@@ -249,13 +271,13 @@ impl TrayIcon {
             hmenu_charset,
             MF_STRING | check_flag(charset == 0),
             IDM_CHARSET_UNICODE,
-            to_wide("Unicode dựng sẵn").as_ptr(),
+            to_wide(tr("Unicode dựng sẵn", "Unicode (Precomposed)")).as_ptr(),
         );
         AppendMenuW(
             hmenu_charset,
             MF_STRING | check_flag(charset == 1),
             IDM_CHARSET_COMPOSITE,
-            to_wide("Unicode tổ hợp").as_ptr(),
+            to_wide(tr("Unicode tổ hợp", "Unicode (Composite)")).as_ptr(),
         );
         AppendMenuW(
             hmenu_charset,
@@ -273,7 +295,7 @@ impl TrayIcon {
             hmenu,
             MF_POPUP,
             hmenu_charset as usize,
-            to_wide("Bảng mã").as_ptr(),
+            to_wide(tr("Bảng mã", "Charset")).as_ptr(),
         );
 
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null_mut());
@@ -283,27 +305,27 @@ impl TrayIcon {
             hmenu,
             MF_STRING | check_flag(enable_macro),
             IDM_TOGGLE_MACRO,
-            to_wide("Bật gõ tắt (Macro)").as_ptr(),
+            to_wide(tr("Bật gõ tắt (Macro)", "Enable Macros")).as_ptr(),
         );
         AppendMenuW(
             hmenu,
             MF_STRING | check_flag(spell_check),
             IDM_TOGGLE_SPELL,
-            to_wide("Kiểm tra chính tả").as_ptr(),
+            to_wide(tr("Kiểm tra chính tả", "Spell Check")).as_ptr(),
         );
         AppendMenuW(
             hmenu,
             MF_STRING | check_flag(start_with_windows),
             IDM_TOGGLE_STARTUP,
-            to_wide("Khởi động cùng Windows").as_ptr(),
+            to_wide(tr("Khởi động cùng Windows", "Start with Windows")).as_ptr(),
         );
 
         if tsf_present {
             let hmenu_tsf = CreatePopupMenu();
             let reg_label = if tsf_registered {
-                "Hủy đăng ký TSF TIP (Unregister)..."
+                tr("Hủy đăng ký TSF TIP (Unregister)...", "Unregister TSF TIP...")
             } else {
-                "Cài đặt / Đăng ký TSF TIP (Register)..."
+                tr("Cài đặt / Đăng ký TSF TIP (Register)...", "Install / Register TSF TIP...")
             };
             AppendMenuW(
                 hmenu_tsf,
@@ -315,42 +337,62 @@ impl TrayIcon {
                 hmenu,
                 MF_POPUP,
                 hmenu_tsf as usize,
-                to_wide("Chế độ TSF IME").as_ptr(),
+                to_wide(tr("Chế độ TSF IME", "TSF IME Mode")).as_ptr(),
             );
         }
+
+        let hmenu_lang = CreatePopupMenu();
+        AppendMenuW(
+            hmenu_lang,
+            MF_STRING | check_flag(!is_en),
+            IDM_LANG_VI,
+            to_wide("Tiếng Việt").as_ptr(),
+        );
+        AppendMenuW(
+            hmenu_lang,
+            MF_STRING | check_flag(is_en),
+            IDM_LANG_EN,
+            to_wide("English").as_ptr(),
+        );
+        AppendMenuW(
+            hmenu,
+            MF_POPUP,
+            hmenu_lang as usize,
+            to_wide(tr("Ngôn ngữ (Language)", "Language")).as_ptr(),
+        );
 
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null_mut());
         AppendMenuW(
             hmenu,
             MF_STRING,
             IDM_SETTINGS,
-            to_wide(&format!("Bảng điều khiển...{settings_hint}")).as_ptr(),
+            to_wide(&format!("{}{settings_hint}", tr("Bảng điều khiển...", "Control Panel..."))).as_ptr(),
         );
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null_mut());
         AppendMenuW(
             hmenu,
             MF_STRING,
             IDM_RESTART_ADMIN,
-            to_wide("Chạy lại với quyền quản trị...").as_ptr(),
+            to_wide(tr("Chạy lại với quyền quản trị...", "Restart as Administrator...")).as_ptr(),
         );
         AppendMenuW(
             hmenu,
             MF_STRING,
             IDM_CHECK_UPDATE,
-            to_wide("Kiểm tra cập nhật...").as_ptr(),
+            to_wide(tr("Kiểm tra cập nhật...", "Check for Updates...")).as_ptr(),
         );
         AppendMenuW(
             hmenu,
             MF_STRING,
             IDM_ABOUT,
-            to_wide("Thông tin (About)...").as_ptr(),
+            to_wide(tr("Thông tin (About)...", "About...")).as_ptr(),
         );
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null_mut());
         AppendMenuW(
             hmenu,
             MF_STRING,
             IDM_EXIT,
-            to_wide("Kết thúc (Thoát)").as_ptr(),
+            to_wide(tr("Kết thúc (Thoát)", "Exit")).as_ptr(),
         );
 
         let mut pt: POINT = zeroed();

@@ -1154,6 +1154,10 @@ pub fn unregister_tsf() -> Result<(), String> {
         delete_hkcu_tree(&format!(
             "Software\\Microsoft\\CTF\\SortOrder\\Language\\0000042a\\{CLSID_STR}"
         ));
+        delete_hkcu_tree("Software\\Microsoft\\CTF\\SortOrder\\AssemblyItem\\0x0000042a");
+        delete_hkcu_tree("Software\\Microsoft\\CTF\\SortOrder\\AssemblyItem\\0x0000042A");
+        delete_hkcu_tree("Software\\Microsoft\\CTF\\Assemblies\\0x0000042a");
+        delete_hkcu_tree("Software\\Microsoft\\CTF\\Assemblies\\0x0000042A");
         delete_hkcu_tree(&format!(
             "Software\\Microsoft\\CTF\\SortOrder\\Language\\00000409\\{LEGACY_CLSID_STR}"
         ));
@@ -1171,11 +1175,66 @@ pub fn unregister_tsf() -> Result<(), String> {
     // after regsvr32 /u so UnregisterServer's InstallLayoutOrTip calls cannot re-populate them.
     cleanup_redundant_vietnamese_layouts();
     sync_win_user_language_list_on_unregister();
+    cleanup_redundant_vietnamese_layouts();
     unsafe {
         remove_vietnamese_profile_if_empty();
     }
 
     Ok(())
+}
+
+/// Self-heals orphaned `042a` Preload/CTF AssemblyItem entries on startup when VietFlow TSF
+/// is NOT registered and Windows `User Profile\Languages` does not include `vi`.
+pub fn cleanup_orphaned_vietnamese_remnants_if_unregistered() {
+    if is_tsf_registered() {
+        return;
+    }
+    unsafe {
+        let mut hprof: HKEY = std::ptr::null_mut();
+        let prof_path = to_wide("Control Panel\\International\\User Profile\0");
+        let mut has_vi = false;
+        if RegOpenKeyExW(HKEY_CURRENT_USER, prof_path.as_ptr(), 0, KEY_READ, &mut hprof) == 0
+            && !hprof.is_null()
+        {
+            let langs_name = to_wide("Languages\0");
+            let mut val_type = 0u32;
+            let mut buf = [0u16; 512];
+            let mut bytes = (buf.len() * 2) as u32;
+            if windows_sys::Win32::System::Registry::RegQueryValueExW(
+                hprof,
+                langs_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut val_type,
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            ) == 0
+                && val_type == 7
+            {
+                let units = (bytes as usize) / 2;
+                let mut start = 0usize;
+                for i in 0..units {
+                    if buf[i] == 0 {
+                        if i > start {
+                            let lang = String::from_utf16_lossy(&buf[start..i]);
+                            if lang.eq_ignore_ascii_case("vi") || lang.eq_ignore_ascii_case("vi-vn") {
+                                has_vi = true;
+                                break;
+                            }
+                        }
+                        start = i + 1;
+                    }
+                }
+            }
+            RegCloseKey(hprof);
+        }
+        if !has_vi {
+            delete_hkcu_tree("Software\\Microsoft\\CTF\\SortOrder\\AssemblyItem\\0x0000042a");
+            delete_hkcu_tree("Software\\Microsoft\\CTF\\SortOrder\\AssemblyItem\\0x0000042A");
+            delete_hkcu_tree("Software\\Microsoft\\CTF\\Assemblies\\0x0000042a");
+            delete_hkcu_tree("Software\\Microsoft\\CTF\\Assemblies\\0x0000042A");
+            cleanup_redundant_vietnamese_layouts();
+        }
+    }
 }
 
 /// Reinstalls (unregisters and re-registers) the VietFlow TSF COM TIP DLL.

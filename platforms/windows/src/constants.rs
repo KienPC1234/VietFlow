@@ -39,6 +39,9 @@ pub const IDM_RESTART_ADMIN: usize = 1072;
 
 pub const IDM_TSF_REGISTER: usize = 1081;
 
+pub const IDM_LANG_VI: usize = 1090;
+pub const IDM_LANG_EN: usize = 1091;
+
 // Windows Class Names & IPC Identifiers
 pub const WINDOW_CLASS_DAEMON: &str = "VietFlowMessageWindowClass";
 pub const WINDOW_TITLE_DAEMON: &str = "VietFlowDaemon";

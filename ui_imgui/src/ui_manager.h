@@ -87,9 +87,17 @@ private:
     void SyncTextBuffersFromConfig();
     void RefreshTsfState();
     bool TsfActive() const;
+    void OnInputMethodChanged(int prev_method);
+    void HandleVniGuardedToggle(const char* label, bool* value, const char* help, int target_id);
+    void RenderVniWarningModal();
+    const char* T(const char* vi, const char* en) const {
+        return config_.ui_language == 1 ? en : vi;
+    }
 
     // Hotkey recording state
     bool recording_hotkey_ = false;
+    int vni_warn_target_ = 0; // 1 = auto_switch_by_typing, 2 = auto_detect_game_mode
+    bool open_vni_warn_popup_ = false;
 };
 
 } // namespace vietflow
