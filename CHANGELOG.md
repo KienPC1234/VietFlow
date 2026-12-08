@@ -4,6 +4,28 @@ Mọi thay đổi đáng chú ý của VietFlow được ghi ở đây.
 Định dạng dựa trên [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/),
 phiên bản theo [Semantic Versioning](https://semver.org/lang/vi/).
 
+## [0.1.9] - 2026-12-08
+
+### Added
+
+- **Tối ưu Fcitx5 addon & port giao diện cài đặt Dear ImGui sang Linux**: Hỗ trợ ứng dụng cài đặt VietFlow gốc trên Linux (`.desktop` entry, font nhúng qua CMake, đồng bộ cấu hình Fcitx5).
+
+### Changed
+
+- **Đồng bộ vị trí nút Mở rộng / Thu gọn ở góc phải**: Chuyển nút `<< Thu gọn` sang sát mép phải và neo mép phải cửa sổ khi chuyển chế độ để nút luôn nằm ngay dưới con trỏ chuột.
+- **Ẩn thanh cuộn thừa ở các tab đã hiển thị đủ nội dung**: Chỉ hiện thanh cuộn dọc khi nội dung trang tràn rõ rệt (trên 48px theo DPI), vẫn giữ cuộn chuột cho phần tràn nhỏ.
+
+### Fixed
+
+- **Sửa lỗi gõ từ tiếng Anh có phím dấu lặp giữa từ (`passenger`, `passengers`...)**: Không kích hoạt chuyển ngôn ngữ giữa từ khi hoàn tác thanh bằng phím lặp trong chế độ Hook, giữ trọn bộ từ cho đến khi ngắt từ mới khôi phục đầy đủ.
+- **Cải thiện AutoSwitch tiếng Anh cho câu dài & bigram (`did you remember that i told you yesterday`, `hello world`)**:
+  - Tự chuyển sang English với 0 backspace khi gõ từ 2 từ tiếng Anh rõ ràng liên tiếp (kể cả khi không bị bỏ dấu nhầm hoặc ở chế độ VNI), vẫn giữ nguyên chế độ tiếng Việt cho 1 từ tiếng Anh lẻ trong câu tiếng Việt (`anh open cửa`).
+  - Chặn lookback xóa ngược các từ trước đã ở dạng nguyên gốc và bổ sung nhận diện bigram tiếng Anh để `đi you ` tự khôi phục thành `did you `.
+  - Xử lý chuyển ngôn ngữ AutoSwitch khi kết thúc từ bằng phím `Enter` hoặc `Tab` trong Windows Hook.
+- **Sửa lỗi hoàn tác phím dấu giữa từ bị cắt mất chữ cuối (`hosst` -> `hoss`, `tesst` -> `tess`, `disst` -> `diss`)**: Xóa cờ `pending_doubled_fix` ngay khi gõ tiếp ký tự sau bước hoàn tác dấu (và chỉ cho phép cắt ký tự cuối khi hai ký tự cuối của `raw_chars` thực sự trùng nhau như `mixx` -> `mix`).
+- **Tự động chuyển sang English khi chủ động hoàn tác dấu biến đổi ở cuối từ tiếng Anh (`raww`, `noww`, `howw`, `seee`, `tooo`)**: Bật `pending_doubled_fix` trong các nhánh hoàn tác dấu mũ/móc/trăng/đ (`try_apply_modify`, `apply_hook_all`) để khi nhấn Space nhận diện đúng từ tiếng Anh gốc (`raw`, `now`, `how`, `see`, `too`) và chuyển sang chế độ English với 0 backspace.
+- **Sửa lỗi tự ý đổi từ tiếng Việt sang tiếng Anh trong danh sách mặc định (`ENGLISH_KEYWORDS`)**: Gỡ các từ trùng chuỗi Telex tiếng Việt thông dụng (`host` -> `hót`, `cast` -> `cát`, `last` -> `lát`, `mist` -> `mít`, `rust` -> `rút`, `mix` -> `mĩ`, `axis` -> `ái`) khỏi danh sách ép tiếng Anh mặc định.
+
 ## [0.1.8] - 2026-12-04
 
 ### Added

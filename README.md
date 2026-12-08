@@ -1,10 +1,10 @@
 # VietFlow
 
-Lightweight native Vietnamese input method for Windows and Linux (Fcitx5).
-Rust core engine (`vietflow-core`) with a Win32 hook daemon, optional Text Services Framework (TSF) COM server, Dear ImGui + DirectX 11 settings UI on Windows, and an Fcitx5 addon on Linux.
+Fast, lightweight Vietnamese input method for Windows and Linux (~2.5 MB RAM, 0% idle CPU, zero extra runtime dependencies).
+Built for smooth bilingual Vietnamese/English typing with smart E/V AutoSwitch, game-safe WASD handling, per-app profiles, and a clean Compact / Expanded UI in Vietnamese and English.
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="VietFlow Settings UI" width="760" />
+  <img src="assets/screenshot.png" alt="VietFlow Settings UI (Compact Mode)" width="520" />
 </p>
 
 Repository: [https://github.com/KienPC1234/VietFlow](https://github.com/KienPC1234/VietFlow)
@@ -36,7 +36,9 @@ Repository: [https://github.com/KienPC1234/VietFlow](https://github.com/KienPC12
 | **Dynamic Macro Tokens** | `@date`, `@time`, `@datetime`, `@clipboard`, `@tab`, `@newline`, CSV/TSV | Static text | Static text | Static text |
 | **License** | Open Source (GPL-3.0-or-later) | Closed Source (freeware) | Open Source (GPLv3) | Closed Source (v4.6 RC2) |
 
-## Layout
+## Architecture & Layout
+
+VietFlow is powered by a shared Rust core engine (`vietflow-core`), paired with a Win32 hook daemon, an optional Text Services Framework (TSF) COM server, and a Dear ImGui + DirectX 11 settings UI on Windows, plus a native Fcitx5 addon and Dear ImGui settings UI on Linux.
 
 ```
 core/                  Vietnamese engine (Rust std, C ABI in ffi/vietflow_core.h)
@@ -44,7 +46,7 @@ ffi/                   Public C ABI header
 platforms/windows/     Win32 hook daemon, tray host, config watcher, updater
 platforms/windows_tsf/ Text Services Framework (TSF) TIP COM server (vietflow_tsf.dll)
 platforms/linux_fcitx5/ Linux Fcitx5 input method addon (vietflow.so)
-ui_imgui/              Dear ImGui + DirectX 11 settings UI (C++20)
+ui_imgui/              Dear ImGui settings UI (DirectX 11 on Windows, OpenGL/GLFW on Linux)
 installer/wix/         Native WiX Toolset v5 MSI project
 installer/winget/      WinGet package manifests
 assets/                Application and tray icons

@@ -568,13 +568,22 @@ void UiManager::ApplyUserThemeAndMode(bool mode_changed) {
     }
 }
 
+static float g_page_scroll_overflow = 0.0f;
+
 static void BeginPageScroll() {
     // Keep the tab bar and the Save button fixed; only the page body scrolls.
     // Use NoBackground so the outer WindowBg remains seamless edge-to-edge without a color cut.
-    ImGui::BeginChild("##PageScroll", ImVec2(0.0f, 0.0f), false, ImGuiWindowFlags_NoBackground);
+    // A scrollbar is shown only when the page overflows noticeably; a marginal overflow
+    // (a few pixels of padding) stays reachable via the mouse wheel without a distracting bar.
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoBackground;
+    if (g_page_scroll_overflow <= Px(48.0f)) {
+        flags |= ImGuiWindowFlags_NoScrollbar;
+    }
+    ImGui::BeginChild("##PageScroll", ImVec2(0.0f, 0.0f), false, flags);
 }
 
 static void EndPageScroll() {
+    g_page_scroll_overflow = ImGui::GetScrollMaxY();
     ImGui::EndChild();
 }
 
@@ -732,18 +741,6 @@ void UiManager::Render() {
         ImGui::SameLine(start_x);
     }
 
-    if (ImGui::Button(compact_btn_label, ImVec2(compact_btn_w, Px(30.0f)))) {
-        config_.compact_mode = true;
-        ApplyUserThemeAndMode(true);
-        SaveConfig();
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("%s", T("Chuyển về giao diện tối giản (như UniKey / EVKey).",
-                                  "Switch to compact mode (like UniKey / EVKey)."));
-    }
-
-    ImGui::SameLine(0.0f, spacing);
-
     if (ImGui::Button(reset_btn_label, ImVec2(reset_btn_w, Px(30.0f)))) {
         ResetToDefaults();
     }
@@ -761,6 +758,18 @@ void UiManager::Render() {
         CloseUiWindow(hwnd_);
     }
     ImGui::PopStyleColor(4);
+
+    // Compact toggle sits at the far right, mirroring the Expand button position in compact mode.
+    ImGui::SameLine(0.0f, spacing);
+    if (ImGui::Button(compact_btn_label, ImVec2(compact_btn_w, Px(30.0f)))) {
+        config_.compact_mode = true;
+        ApplyUserThemeAndMode(true);
+        SaveConfig();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", T("Chuyển về giao diện tối giản (như UniKey / EVKey).",
+                                  "Switch to compact mode (like UniKey / EVKey)."));
+    }
 
     ImGui::Spacing();
 

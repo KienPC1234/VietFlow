@@ -307,6 +307,19 @@ foreach ($a in $archs) {
             }
             Write-Host "      TSF (x64): $($tsfDll) -> $($destTsf)" -ForegroundColor Green
         }
+        # Refresh README compact UI screenshot automatically from the newly built x64 binary
+        $screenshotPath = Join-Path $root "assets\screenshot.png"
+        try {
+            $capProc = Start-Process -FilePath $builtDist[$a] -ArgumentList @("--capture-screenshot", $screenshotPath, "--compact", "--dark", "--vi") -Wait -PassThru -NoNewWindow
+            if ($capProc.ExitCode -eq 0 -and (Test-Path $screenshotPath)) {
+                $shotKb = [math]::Round((Get-Item $screenshotPath).Length / 1KB, 1)
+                Write-Host "      Screenshot (Compact): $screenshotPath ($shotKb KB)" -ForegroundColor Green
+            } else {
+                Write-Warning "Auto-screenshot exited with code $($capProc.ExitCode); keeping existing assets/screenshot.png."
+            }
+        } catch {
+            Write-Warning "Auto-screenshot skipped: $($_.Exception.Message)"
+        }
     } elseif ($a -eq 'x86') {
         $tsfDll86 = Join-Path $root "platforms\windows_tsf\build-x86\Release\vietflow_tsf.dll"
         if (-not (Test-Path $tsfDll86) -or (Get-PeArchitecture $tsfDll86) -ne "x86") { throw "Missing or mismatched x86 TSF DLL" }

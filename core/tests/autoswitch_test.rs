@@ -151,6 +151,39 @@ fn test_autoswitch_doubled_key_recovery() {
     engine.reset();
     let out_box = process_string(&mut engine, "boxx ");
     assert_eq!(out_box, "box ");
+
+    // Mid-word tone undo followed by more letters ("hosst" -> "host", "tesst" -> "test",
+    // "disst" -> "dist") must NOT trim the final 't' into "hoss"/"tess"/"diss".
+    for (input, expected) in [("hosst ", "host "), ("tesst ", "test "), ("disst ", "dist ")] {
+        engine.reset();
+        assert_eq!(
+            process_string(&mut engine, input),
+            expected,
+            "Mid-word doubled undo corrupted word for: {input}"
+        );
+    }
+
+    // Intentional modify-key undo at word end ("raww" -> "raw", "noww" -> "now",
+    // "seee" -> "see", "tooo" -> "too") must keep the word clean AND switch to English.
+    for (input, expected) in [
+        ("raww ", "raw "),
+        ("noww ", "now "),
+        ("howw ", "how "),
+        ("seee ", "see "),
+        ("tooo ", "too "),
+    ] {
+        engine.reset();
+        assert_eq!(
+            process_string(&mut engine, input),
+            expected,
+            "Modify-key undo output mismatch for: {input}"
+        );
+        assert_eq!(
+            engine.take_auto_switch_request(),
+            Some(false),
+            "Modify-key undo must auto-switch to English for: {input}"
+        );
+    }
 }
 
 #[test]
@@ -360,5 +393,61 @@ fn test_custom_english_keywords_autoswitch() {
     let out_props = process_string(&mut engine, "props ");
     assert_eq!(out_props, "props ");
     assert_eq!(engine.take_auto_switch_request(), Some(false));
+}
+
+#[test]
+fn test_consecutive_english_sentence_and_did_you_bigram_lookback() {
+    // SimpleTelex: "did you " restores "đi" -> "did" via English bigram ("did", "you")
+    // and switches to English immediately on "you ".
+    let mut telex = VietFlowEngine::new(
+        EngineOptions {
+            method: InputMethod::SimpleTelex,
+            auto_switch_by_typing: true,
+            ..Default::default()
+        },
+        CharsetId::Unicode,
+    );
+    let out = process_string(&mut telex, "did you ");
+    assert_eq!(out, "did you ");
+    assert_eq!(telex.take_auto_switch_request(), Some(false));
+
+    // Plain consecutive English words ("hello world ") switch to English on the 2nd word
+    // with zero backspaces, while single English words in Vietnamese ("anh open cuwar ") stay VN.
+    telex.reset();
+    let mut screen = String::new();
+    for c in "hello ".chars() {
+        let (bk, t) = telex.process_key(c);
+        assert_eq!(bk, 0);
+        screen.push_str(t.as_str());
+    }
+    assert_eq!(telex.take_auto_switch_request(), None);
+    for c in "world ".chars() {
+        let (bk, t) = telex.process_key(c);
+        assert_eq!(bk, 0);
+        screen.push_str(t.as_str());
+    }
+    assert_eq!(screen, "hello world ");
+    assert_eq!(telex.take_auto_switch_request(), Some(false));
+
+    // VNI: unaccented English sentence "did you remember that i told you yesterday "
+    // switches to English on the 2nd consecutive English word ("you ") with zero backspaces.
+    let mut vni = VietFlowEngine::new(
+        EngineOptions {
+            method: InputMethod::Vni,
+            auto_switch_by_typing: true,
+            ..Default::default()
+        },
+        CharsetId::Unicode,
+    );
+    for c in "did ".chars() {
+        let (bk, _) = vni.process_key(c);
+        assert_eq!(bk, 0);
+    }
+    assert_eq!(vni.take_auto_switch_request(), None);
+    for c in "you ".chars() {
+        let (bk, _) = vni.process_key(c);
+        assert_eq!(bk, 0);
+    }
+    assert_eq!(vni.take_auto_switch_request(), Some(false));
 }
 

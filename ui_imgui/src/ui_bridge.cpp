@@ -25,6 +25,16 @@ int ShowConverterGui(const char* config_path) {
     return vietflow::RunAppWindow(path, true, nullptr);
 }
 
+int CaptureSettingsScreenshot(const char* config_path,
+                              const char* output_png_path,
+                              int compact_mode,
+                              int ui_theme,
+                              int ui_language) {
+    std::string cfg = config_path ? config_path : "";
+    std::string out = output_png_path ? output_png_path : "";
+    return vietflow::CaptureAppWindowScreenshot(cfg, out, compact_mode != 0, ui_theme, ui_language);
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -705,6 +705,24 @@ mod tests {
         };
         let mut engine = VietFlowEngine::new(options, CharsetId::Unicode);
         assert_eq!(process_string(&mut engine, "test "), "test ");
+
+        // Inline-tone Vietnamese words that collide with English words must stay
+        // Vietnamese by default (not forced to English via ENGLISH_KEYWORDS).
+        for (input, expected) in [
+            ("host ", "hót "),
+            ("cast ", "cát "),
+            ("last ", "lát "),
+            ("mist ", "mít "),
+            ("rust ", "rút "),
+            ("mix ", "mĩ "),
+        ] {
+            let mut vn_engine = VietFlowEngine::default();
+            assert_eq!(
+                process_string(&mut vn_engine, input),
+                expected,
+                "Vietnamese word collided with default English keywords: {input}"
+            );
+        }
     }
 
     #[test]
@@ -1346,6 +1364,28 @@ mod tests {
                 expected,
                 "Failed VNI edge case for: {input}"
             );
+        }
+    }
+
+    #[test]
+    fn test_tone_undo_does_not_switch_language_mid_word() {
+        for input in ["passenger ", "passengers ", "Passenger ", "the passenger "] {
+            let mut engine = VietFlowEngine::default();
+            let mut screen: Vec<char> = Vec::new();
+            for (index, c) in input.chars().enumerate() {
+                let (backspaces, out) = engine.process_key(c);
+                let request = engine.take_auto_switch_request();
+                let is_break = c == ' ';
+                assert!(
+                    is_break || request.is_none(),
+                    "Unexpected mid-word language switch at index {index} for: {input}"
+                );
+                for _ in 0..backspaces {
+                    screen.pop();
+                }
+                screen.extend(out.chars());
+            }
+            assert_eq!(screen.into_iter().collect::<String>(), input);
         }
     }
 }

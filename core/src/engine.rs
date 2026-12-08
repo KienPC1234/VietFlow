@@ -310,8 +310,12 @@ impl VietFlowEngine {
         if self.options.auto_switch_by_typing && !self.raw_chars.is_empty() {
             if self.pending_doubled_fix {
                 self.pending_doubled_fix = false;
-                if self.raw_chars.len() >= 3 {
-                    let trimmed_chars = self.raw_chars.len() - 1;
+                let n = self.raw_chars.len();
+                if n >= 3
+                    && to_lower_ascii(self.raw_chars[n - 1])
+                        == to_lower_ascii(self.raw_chars[n - 2])
+                {
+                    let trimmed_chars = n - 1;
                     let mut trimmed_raw = KeyText::new();
                     let mut trimmed_lower = KeyText::new();
                     for &rc in &self.raw_chars[..trimmed_chars] {
@@ -343,11 +347,21 @@ impl VietFlowEngine {
                     self.is_valid_vietnamese_word(),
                 );
             let is_english_keyword = !is_slang && self.matches_english_keyword(raw_lower.as_str());
+            let is_already_raw =
+                display_word.as_str() == raw_word.as_str() && !self.restored_from_phonotactics;
+            let is_plain_english = !is_slang
+                && is_already_raw
+                && !self.ends_with_unapplied_vni_digit()
+                && (is_english_keyword
+                    || crate::autoswitch::is_clearly_english_word(raw_word.as_str()));
 
-            if should_switch || is_english_keyword {
-                let is_already_raw =
-                    display_word.as_str() == raw_word.as_str() && !self.restored_from_phonotactics;
-                self.auto_switch_requested = if is_already_raw { None } else { Some(false) };
+            if should_switch || is_english_keyword || is_plain_english {
+                let consecutive_english = is_already_raw && self.lookback.prev_was_english();
+                self.auto_switch_requested = if is_already_raw && !consecutive_english {
+                    None
+                } else {
+                    Some(false)
+                };
                 self.lookback
                     .push_word(raw_word.as_str(), raw_word.as_str(), true);
                 if is_already_raw {
@@ -1001,6 +1015,7 @@ impl VietFlowEngine {
     }
 
     fn append_non_vn_letter(&mut self, c: char) -> (usize, KeyText) {
+        self.pending_doubled_fix = false;
         self.raw_chars.push(c);
         let slot = Slot::new(c);
         self.buffer.push(slot);
@@ -1104,7 +1119,6 @@ impl VietFlowEngine {
             self.temp_disabled = true;
             if self.options.auto_switch_by_typing {
                 self.pending_doubled_fix = true;
-                self.auto_switch_requested = Some(false);
             }
             if raw_key.is_ascii_digit() {
                 if let Some(idx) = self.last_tone_raw_idx.take() {
@@ -1181,6 +1195,9 @@ impl VietFlowEngine {
                         last_slot.lexi = if last_slot.is_upper { VnLexiName::D } else { VnLexiName::d };
                         last_slot.modified = false;
                         self.temp_disabled = true;
+                        if self.options.auto_switch_by_typing {
+                            self.pending_doubled_fix = true;
+                        }
                         self.buffer.push(Slot::new(raw_key));
                         return Some(self.rebuild_current_word());
                     }
@@ -1224,6 +1241,9 @@ impl VietFlowEngine {
                                 slot.lexi = if slot.is_upper { VnLexiName::D } else { VnLexiName::d };
                                 slot.modified = false;
                                 self.temp_disabled = true;
+                                if self.options.auto_switch_by_typing {
+                                    self.pending_doubled_fix = true;
+                                }
                                 self.buffer.push(Slot::new(raw_key));
                                 return Some(self.rebuild_current_word());
                             }
@@ -1249,6 +1269,9 @@ impl VietFlowEngine {
                         last_slot.lexi = iso_to_vn_lexi(last_slot_char);
                         last_slot.modified = false;
                         self.temp_disabled = true;
+                        if self.options.auto_switch_by_typing {
+                            self.pending_doubled_fix = true;
+                        }
                         self.buffer.push(Slot::new(raw_key));
                         return Some(self.rebuild_current_word());
                     }
@@ -1297,6 +1320,9 @@ impl VietFlowEngine {
                                         slot.lexi = iso_to_vn_lexi(slot_char);
                                         slot.modified = false;
                                         self.temp_disabled = true;
+                                        if self.options.auto_switch_by_typing {
+                                            self.pending_doubled_fix = true;
+                                        }
                                         self.buffer.push(Slot::new(raw_key));
                                         return Some(self.rebuild_current_word());
                                     }
@@ -1440,6 +1466,9 @@ impl VietFlowEngine {
                                 slot.lexi = if slot.is_upper { VnLexiName::D } else { VnLexiName::d };
                                 slot.modified = false;
                                 self.temp_disabled = true;
+                                if self.options.auto_switch_by_typing {
+                                    self.pending_doubled_fix = true;
+                                }
                                 self.buffer.push(Slot::new(raw_key));
                                 return Some(self.rebuild_current_word());
                             }
@@ -1628,6 +1657,9 @@ impl VietFlowEngine {
                 };
                 slot.modified = false;
                 self.temp_disabled = true;
+                if self.options.auto_switch_by_typing && !raw_key.is_ascii_digit() {
+                    self.pending_doubled_fix = true;
+                }
                 self.refresh_tone_position();
                 self.buffer.push(Slot::new(raw_key));
                 return Some(self.rebuild_current_word());
@@ -1669,6 +1701,9 @@ impl VietFlowEngine {
                         prev.lexi = if prev.is_upper { VnLexiName::U } else { VnLexiName::u };
                         prev.modified = false;
                         self.temp_disabled = true;
+                        if self.options.auto_switch_by_typing && !raw_key.is_ascii_digit() {
+                            self.pending_doubled_fix = true;
+                        }
                         self.refresh_tone_position();
                         self.buffer.push(Slot::new(raw_key));
                         return Some(self.rebuild_current_word());
@@ -1714,12 +1749,16 @@ impl VietFlowEngine {
         let is_slang = crate::autoswitch::is_vietnamese_abbrev_or_slang(raw_lower.as_str());
 
         if self.options.auto_switch_by_typing && !self.raw_chars.is_empty() {
-            // 1. Doubled key fix: e.g. "mixx" -> "mix"
+            // 1. Doubled key fix: e.g. "mixx" -> "mix" (only when the word ends in a doubled key)
             if self.pending_doubled_fix {
                 self.pending_doubled_fix = false;
-                if self.raw_chars.len() >= 3 {
+                let n = self.raw_chars.len();
+                if n >= 3
+                    && to_lower_ascii(self.raw_chars[n - 1])
+                        == to_lower_ascii(self.raw_chars[n - 2])
+                {
                     // Char-boundary safe: raw may contain multibyte (e.g. typed đ/ơ/ư).
-                    let trimmed_chars = self.raw_chars.len() - 1;
+                    let trimmed_chars = n - 1;
                     let mut trimmed_raw = KeyText::new();
                     let mut trimmed_lower = KeyText::new();
                     for &rc in &self.raw_chars[..trimmed_chars] {
@@ -1730,13 +1769,17 @@ impl VietFlowEngine {
                     let trimmed_en =
                         crate::autoswitch::lookup_en_score(trimmed_lower.as_str()).is_some();
                     if !full_en && trimmed_en {
-                        let backspaces = self.display_len;
-                        let mut out = KeyText::from_str(trimmed_raw.as_str());
-                        out.push_char(c);
                         self.auto_switch_requested = Some(false);
                         self.lookback
                             .push_word(trimmed_raw.as_str(), trimmed_raw.as_str(), true);
                         self.word_history.clear();
+                        if display_word.as_str() == trimmed_raw.as_str() {
+                            self.reset_word();
+                            return (0, KeyText::from_char(c));
+                        }
+                        let backspaces = self.display_len;
+                        let mut out = KeyText::from_str(trimmed_raw.as_str());
+                        out.push_char(c);
                         self.reset_word();
                         return (backspaces, out);
                     }
@@ -1780,11 +1823,20 @@ impl VietFlowEngine {
                     }
                 }
 
-                if should_switch || is_english_keyword {
-                    let is_already_raw = display_word.as_str() == raw_word.as_str()
-                        && !self.restored_from_phonotactics;
+                let is_already_raw = display_word.as_str() == raw_word.as_str()
+                    && !self.restored_from_phonotactics;
+                let is_plain_english = is_already_raw
+                    && (is_english_keyword
+                        || crate::autoswitch::is_clearly_english_word(raw_word.as_str()));
+
+                if should_switch || is_english_keyword || is_plain_english {
                     if is_already_raw {
-                        self.auto_switch_requested = None;
+                        let consecutive_english = self.lookback.prev_was_english();
+                        self.auto_switch_requested = if consecutive_english {
+                            Some(false)
+                        } else {
+                            None
+                        };
                         self.lookback
                             .push_word(raw_word.as_str(), raw_word.as_str(), true);
                         self.save_current_word_to_history(raw_word.as_str(), c);

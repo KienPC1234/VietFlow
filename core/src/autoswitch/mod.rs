@@ -65,6 +65,37 @@ pub fn lookup_vn_score(telex_key: &str) -> Option<i8> {
     None
 }
 
+/// True when some English dictionary word is strictly longer than `prefix` and starts with it.
+pub fn has_longer_en_word_with_prefix(prefix: &str) -> bool {
+    if prefix.is_empty() || prefix.len() >= 32 || data::EN_COUNT == 0 {
+        return false;
+    }
+    let target = prefix.as_bytes();
+    let mut lo = 0usize;
+    let mut hi = data::EN_COUNT;
+
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let entry = get_entry(data::EN_WORDS_RAW, &data::EN_OFFSETS, mid);
+        if entry < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    for idx in lo..data::EN_COUNT {
+        let entry = get_entry(data::EN_WORDS_RAW, &data::EN_OFFSETS, idx);
+        if !entry.starts_with(target) {
+            return false;
+        }
+        if entry.len() > target.len() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Look up the log-frequency score of a raw lowercase English word.
 /// Returns score in range [-120, 120] (where 10 points = 10x frequency), or None if not found.
 pub fn lookup_en_score(raw_word: &str) -> Option<i8> {
@@ -318,6 +349,28 @@ pub fn is_vietnamese_abbrev_or_slang(word: &str) -> bool {
         | "stream" | "drop" | "feed" | "story" | "vibe" | "mood" | "safe" | "fake"
         | "auth" | "token" | "key" | "id" | "user" | "admin" | "pin" | "slot"
     )
+}
+
+/// Returns true when `raw_word` is a clear unaccented English word (not Vietnamese slang,
+/// and either absent from the Vietnamese dictionary or at least `AS_PREFER` above its VN score).
+pub fn is_clearly_english_word(raw_word: &str) -> bool {
+    if raw_word.len() < 2 || raw_word.len() > 32 {
+        return false;
+    }
+    let lower = ascii_lowercase_inline(raw_word);
+    if is_vietnamese_abbrev_or_slang(lower.as_str()) {
+        return false;
+    }
+    let Some(en) = lookup_en_score(lower.as_str()) else {
+        return false;
+    };
+    let vn = to_telex_normalized_key_inline(lower.as_str())
+        .as_deref()
+        .and_then(lookup_vn_score);
+    match vn {
+        None => true,
+        Some(v) => (en as i16 - v as i16) >= AS_PREFER as i16,
+    }
 }
 
 /// Evaluates whether a word finished in Vietnamese mode should be restored to raw English keys.

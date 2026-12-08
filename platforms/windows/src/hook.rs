@@ -1727,11 +1727,46 @@ pub unsafe extern "system" fn low_level_keyboard_proc(
             let break_ch = if vk == VK_RETURN { '\n' } else { '\t' };
             let now_ms = get_tick_count_64();
             let (backspaces, text) = state.engine.process_key_with_time(break_ch, now_ms);
+            let auto_switch_req = state.engine.take_auto_switch_request();
             state.macro_buffer.clear();
             if vk == VK_RETURN {
                 state.game_detector.reset();
             }
-            if backspaces > 0 && state.send_engine_output(backspaces, &text) {
+            let admitted = if backspaces > 0 {
+                if auto_switch_req == Some(false) && state.config.auto_switch_by_typing {
+                    let replacement = text.as_str().strip_suffix(break_ch).unwrap_or(text.as_str());
+                    crate::inject::send_atomic_word_break(
+                        backspaces,
+                        replacement,
+                        Some(vk),
+                        state.injection_mode,
+                    )
+                } else {
+                    state.send_engine_output(backspaces, &text)
+                }
+            } else {
+                true
+            };
+            if should_commit_auto_english_switch(
+                auto_switch_req,
+                state.config.auto_switch_by_typing,
+                admitted,
+            ) {
+                state.toggle_language();
+                let effective = state.effective_enabled();
+                crate::tsf::sync_tsf_config_with_profile(
+                    &state.config,
+                    state.active_profile.as_ref(),
+                    effective,
+                );
+                let tray_hwnd = state.tray_hwnd;
+                let play_sound = state.config.notification_sound;
+                PostMessageW(tray_hwnd, WM_TRAYICON, 0, if effective { 1 } else { 0 });
+                if play_sound {
+                    play_notification_sound();
+                }
+            }
+            if backspaces > 0 && admitted {
                 return 1;
             }
             state.engine.reset();

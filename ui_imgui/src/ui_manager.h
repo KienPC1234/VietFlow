@@ -29,6 +29,11 @@ public:
     void SaveConfig();
     void ResetToDefaults();
     void SetOnSavedCallback(std::function<void()> cb) { on_saved_cb_ = cb; }
+    void ApplyPreviewOverrides(bool compact_mode, int ui_theme, int ui_language) {
+        config_.compact_mode = compact_mode;
+        config_.ui_theme = ui_theme;
+        config_.ui_language = ui_language;
+    }
 
 private:
     void RenderCompact();

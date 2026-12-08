@@ -312,6 +312,13 @@ extern "C" {
     fn SetTrayFontData(data: *const u8, size: usize);
     fn ShowSettingsGui(config_path: *const std::ffi::c_char, on_saved: Option<extern "C" fn()>) -> i32;
     fn ShowConverterGui(config_path: *const std::ffi::c_char) -> i32;
+    fn CaptureSettingsScreenshot(
+        config_path: *const std::ffi::c_char,
+        output_png_path: *const std::ffi::c_char,
+        compact_mode: i32,
+        ui_theme: i32,
+        ui_language: i32,
+    ) -> i32;
 }
 
 fn run_native_gui(convert_mode: bool) {
@@ -422,6 +429,34 @@ fn main() {
             println!("Chưa có file log tại {log_path} hoặc file đang trống.");
         }
         std::process::exit(0);
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--capture-screenshot") {
+        let Some(out_path) = args.get(pos + 1) else {
+            eprintln!("Usage: VietFlow --capture-screenshot <output.png> [--compact|--expanded] [--dark|--light] [--vi|--en]");
+            std::process::exit(2);
+        };
+        let compact_mode = !args.iter().any(|a| a == "--expanded");
+        let ui_theme = if args.iter().any(|a| a == "--light") { 2 } else { 1 };
+        let ui_language = if args.iter().any(|a| a == "--en") { 1 } else { 0 };
+
+        let config_path = crate::config::AppConfig::config_path();
+        let cfg_str = config_path.to_string_lossy();
+        let c_cfg = std::ffi::CString::new(cfg_str.as_bytes()).unwrap_or_default();
+        let c_out = std::ffi::CString::new(out_path.as_bytes()).unwrap_or_default();
+
+        let rc = unsafe {
+            SetEmbeddedFontData(EMBEDDED_FONT.as_ptr(), EMBEDDED_FONT.len());
+            SetTrayFontData(ICON_FONT.as_ptr(), ICON_FONT.len());
+            CaptureSettingsScreenshot(
+                c_cfg.as_ptr(),
+                c_out.as_ptr(),
+                if compact_mode { 1 } else { 0 },
+                ui_theme,
+                ui_language,
+            )
+        };
+        std::process::exit(rc);
     }
 
     if args.iter().any(|a| a == "--gui" || a == "-g" || a == "--settings") {

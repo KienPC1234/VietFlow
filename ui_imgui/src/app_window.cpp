@@ -5,9 +5,11 @@
 
 #include <d3d11.h>
 #include <dwmapi.h>
+#include <wincodec.h>
 #include <imgui.h>
 #include <imgui_impl_win32.h>
 #include <imgui_impl_dx11.h>
+#include <vector>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -83,9 +85,9 @@ void SetWindowCompactMode(HWND hwnd, bool compact, bool resize_window) {
 
     RECT cur = {};
     GetWindowRect(hwnd, &cur);
-    const int center_x = (cur.left + cur.right) / 2;
+    // Anchor the right edge so the Expand/Compact toggle stays under the cursor.
     const int center_y = (cur.top + cur.bottom) / 2;
-    int new_x = center_x - new_w / 2;
+    int new_x = cur.right - new_w;
     int new_y = center_y - new_h / 2;
 
     MONITORINFO mi = { sizeof(mi) };
@@ -456,6 +458,213 @@ int RunAppWindow(const std::string& config_path, bool convert_mode, void (*on_sa
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
 
     return 0;
+}
+
+static bool SaveBackbufferToPngWic(const std::string& output_png_path) {
+    if (!g_pSwapChain || !g_pd3dDevice || !g_pd3dDeviceContext || output_png_path.empty()) {
+        return false;
+    }
+
+    ID3D11Texture2D* backbuffer = nullptr;
+    HRESULT hr = g_pSwapChain->GetBuffer(0, IID_PPV_ARGS(&backbuffer));
+    if (FAILED(hr) || !backbuffer) return false;
+
+    D3D11_TEXTURE2D_DESC desc = {};
+    backbuffer->GetDesc(&desc);
+
+    D3D11_TEXTURE2D_DESC staging_desc = desc;
+    staging_desc.Usage = D3D11_USAGE_STAGING;
+    staging_desc.BindFlags = 0;
+    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    staging_desc.MiscFlags = 0;
+
+    ID3D11Texture2D* staging = nullptr;
+    hr = g_pd3dDevice->CreateTexture2D(&staging_desc, nullptr, &staging);
+    if (FAILED(hr) || !staging) {
+        backbuffer->Release();
+        return false;
+    }
+
+    g_pd3dDeviceContext->CopyResource(staging, backbuffer);
+    backbuffer->Release();
+
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    hr = g_pd3dDeviceContext->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr)) {
+        staging->Release();
+        return false;
+    }
+
+    const UINT w = desc.Width;
+    const UINT h = desc.Height;
+    const UINT stride = w * 4;
+    std::vector<BYTE> bgra(static_cast<size_t>(stride) * h);
+    const BYTE* src_rows = static_cast<const BYTE*>(mapped.pData);
+    for (UINT y = 0; y < h; ++y) {
+        const BYTE* src = src_rows + static_cast<size_t>(y) * mapped.RowPitch;
+        BYTE* dst = bgra.data() + static_cast<size_t>(y) * stride;
+        for (UINT x = 0; x < w; ++x) {
+            dst[x * 4 + 0] = src[x * 4 + 2]; // B
+            dst[x * 4 + 1] = src[x * 4 + 1]; // G
+            dst[x * 4 + 2] = src[x * 4 + 0]; // R
+            dst[x * 4 + 3] = 255;            // Opaque A
+        }
+    }
+
+    g_pd3dDeviceContext->Unmap(staging, 0);
+    staging->Release();
+
+    const int wide_len = MultiByteToWideChar(CP_UTF8, 0, output_png_path.c_str(), -1, nullptr, 0);
+    if (wide_len <= 0) return false;
+    std::wstring wide_path(static_cast<size_t>(wide_len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, output_png_path.c_str(), -1, wide_path.data(), wide_len);
+    wide_path.resize(static_cast<size_t>(wide_len - 1));
+
+    HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool com_inited = SUCCEEDED(com_hr);
+
+    IWICImagingFactory* factory = nullptr;
+    IWICStream* stream = nullptr;
+    IWICBitmapEncoder* encoder = nullptr;
+    IWICBitmapFrameEncode* frame = nullptr;
+    bool ok = false;
+
+    hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    if (SUCCEEDED(hr) && factory) {
+        hr = factory->CreateStream(&stream);
+    }
+    if (SUCCEEDED(hr) && stream) {
+        hr = stream->InitializeFromFilename(wide_path.c_str(), GENERIC_WRITE);
+    }
+    if (SUCCEEDED(hr) && factory) {
+        hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+    }
+    if (SUCCEEDED(hr) && encoder && stream) {
+        hr = encoder->Initialize(stream, WICBitmapEncoderNoCache);
+    }
+    if (SUCCEEDED(hr) && encoder) {
+        hr = encoder->CreateNewFrame(&frame, nullptr);
+    }
+    if (SUCCEEDED(hr) && frame) {
+        hr = frame->Initialize(nullptr);
+    }
+    if (SUCCEEDED(hr) && frame) {
+        hr = frame->SetSize(w, h);
+    }
+    if (SUCCEEDED(hr) && frame) {
+        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+        hr = frame->SetPixelFormat(&fmt);
+    }
+    if (SUCCEEDED(hr) && frame) {
+        hr = frame->WritePixels(h, stride, static_cast<UINT>(bgra.size()), bgra.data());
+    }
+    if (SUCCEEDED(hr) && frame) {
+        hr = frame->Commit();
+    }
+    if (SUCCEEDED(hr) && encoder) {
+        hr = encoder->Commit();
+        ok = SUCCEEDED(hr);
+    }
+
+    if (frame) frame->Release();
+    if (encoder) encoder->Release();
+    if (stream) stream->Release();
+    if (factory) factory->Release();
+    if (com_inited) CoUninitialize();
+    return ok;
+}
+
+int CaptureAppWindowScreenshot(const std::string& config_path,
+                               const std::string& output_png_path,
+                               bool compact_mode,
+                               int ui_theme,
+                               int ui_language) {
+    if (output_png_path.empty()) return 1;
+
+    HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+    if (hUser32) {
+        typedef BOOL(WINAPI* PFN_SetProcessDpiAwarenessContext)(DPI_AWARENESS_CONTEXT);
+        auto pfn = (PFN_SetProcessDpiAwarenessContext)GetProcAddress(hUser32, "SetProcessDpiAwarenessContext");
+        if (pfn) pfn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    WNDCLASSEXW wc = {
+        sizeof(wc), CS_CLASSDC, WndProc, 0L, 0L,
+        GetModuleHandleW(nullptr), nullptr, nullptr,
+        nullptr, nullptr, L"VietFlow_Screenshot_Class", nullptr
+    };
+    RegisterClassExW(&wc);
+
+    // Render at crisp 1.5x HiDPI scale regardless of host monitor scaling
+    const float dpi_scale = 1.5f;
+    g_dpi_scale = dpi_scale;
+    g_compact_mode = compact_mode;
+    g_active_ui_theme = ui_theme;
+
+    const int client_w = static_cast<int>((compact_mode ? COMPACT_WIN_W : EXPANDED_WIN_W) * dpi_scale + 0.5f);
+    const int client_h = static_cast<int>((compact_mode ? COMPACT_WIN_H : EXPANDED_WIN_H) * dpi_scale + 0.5f);
+
+    // Hidden borderless popup guarantees exact client_w x client_h without flashing on screen
+    HWND hwnd = CreateWindowW(wc.lpszClassName, WINDOW_TITLE_SETTINGS,
+                              WS_POPUP, -32000, -32000, client_w, client_h,
+                              nullptr, nullptr, wc.hInstance, nullptr);
+    if (!hwnd) {
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        return 1;
+    }
+
+    if (!CreateDeviceD3D(hwnd)) {
+        CleanupDeviceD3D();
+        DestroyWindow(hwnd);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        return 1;
+    }
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(static_cast<float>(client_w), static_cast<float>(client_h));
+
+    SetupFonts(io, dpi_scale);
+    ApplyTheme(dpi_scale, ui_theme);
+
+    ImGui_ImplWin32_Init(hwnd);
+    ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+    g_ui_ready = true;
+
+    UiManager ui_mgr(config_path, false, nullptr);
+    ui_mgr.ApplyPreviewOverrides(compact_mode, ui_theme, ui_language);
+
+    // Render 3 frames so ImGui auto-sizing, fonts, and layout settle completely
+    for (int frame_idx = 0; frame_idx < 3; ++frame_idx) {
+        ImGui_ImplDX11_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        io.DisplaySize = ImVec2(static_cast<float>(client_w), static_cast<float>(client_h));
+        ImGui::NewFrame();
+
+        ui_mgr.Render();
+
+        ImGui::Render();
+        const ImVec4 cc = GetThemeClearColor();
+        const float clear_color[4] = { cc.x, cc.y, cc.z, cc.w };
+        g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
+        g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clear_color);
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        g_pd3dDeviceContext->Flush();
+    }
+
+    const bool saved = SaveBackbufferToPngWic(output_png_path);
+
+    g_ui_ready = false;
+    ImGui_ImplDX11_Shutdown();
+    ImGui_ImplWin32_Shutdown();
+    ImGui::DestroyContext();
+    CleanupDeviceD3D();
+    DestroyWindow(hwnd);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+    return saved ? 0 : 1;
 }
 
 } // namespace vietflow

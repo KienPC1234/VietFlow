@@ -48,6 +48,8 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib=comdlg32");
         println!("cargo:rustc-link-lib=dylib=wininet");
         println!("cargo:rustc-link-lib=dylib=advapi32");
+        println!("cargo:rustc-link-lib=dylib=windowscodecs");
+        println!("cargo:rustc-link-lib=dylib=ole32");
 
         let numeric: Vec<u32> = version
             .split(|c: char| !c.is_ascii_digit())
