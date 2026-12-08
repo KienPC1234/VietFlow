@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=VietFlow Settings
+Name[vi]=Cài đặt VietFlow
+Comment=Configure VietFlow Vietnamese Input Method
+Comment[vi]=Bảng điều khiển bộ gõ tiếng Việt VietFlow
+Exec=vietflow-settings
+Icon=fcitx-vietflow
+Terminal=false
+Categories=Settings;Utility;
+Keywords=vietflow;vietnamese;ime;fcitx5;telex;vni;
+StartupWMClass=vietflow-settings

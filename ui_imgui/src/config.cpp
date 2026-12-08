@@ -3,18 +3,28 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <fstream>
 #include <filesystem>
+#ifdef _WIN32
 #include <windows.h>
 #include <shlobj.h>
+#else
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 
 namespace vietflow {
 
 using json = nlohmann::json;
+#ifdef _WIN32
 // Same per-session writer lock as Rust config.rs: never truncate a live config.
 class ConfigWriteLock {
 public:
-    ConfigWriteLock() : mutex_(CreateMutexW(nullptr, FALSE, L"Local\\VietFlow_Config_Write")) {
+    explicit ConfigWriteLock(const std::filesystem::path&)
+        : mutex_(CreateMutexW(nullptr, FALSE, L"Local\\VietFlow_Config_Write")) {
         if (mutex_) {
             DWORD result = WaitForSingleObject(mutex_, 5000);
             held_ = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
@@ -40,6 +50,38 @@ static bool FlushFileToDisk(const std::filesystem::path& path) {
     CloseHandle(file);
     return ok != FALSE;
 }
+#else
+class ConfigWriteLock {
+public:
+    explicit ConfigWriteLock(const std::filesystem::path& target) {
+        std::filesystem::path lock_path = target.has_parent_path()
+            ? (target.parent_path() / ".vietflow_config.lock")
+            : std::filesystem::path(".vietflow_config.lock");
+        fd_ = open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd_ >= 0) {
+            held_ = (flock(fd_, LOCK_EX) == 0);
+        }
+    }
+    ~ConfigWriteLock() {
+        if (fd_ >= 0) {
+            if (held_) flock(fd_, LOCK_UN);
+            close(fd_);
+        }
+    }
+    bool acquired() const { return held_; }
+private:
+    int fd_ = -1;
+    bool held_ = false;
+};
+
+static bool FlushFileToDisk(const std::filesystem::path& path) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool ok = (fsync(fd) == 0);
+    close(fd);
+    return ok;
+}
+#endif
 
 static bool ReadConfigJson(const std::filesystem::path& path, json& result) {
     try {
@@ -85,6 +127,7 @@ static void NormalizeWordList(std::vector<std::string>& words) {
 }
 
 std::string Config::GetDefaultConfigPath() {
+#ifdef _WIN32
     wchar_t exe_path[MAX_PATH];
     bool is_installed = false;
     std::filesystem::path exe_dir;
@@ -154,13 +197,26 @@ std::string Config::GetDefaultConfigPath() {
         }
     }
     return CONFIG_FILE_NAME;
+#else
+    std::filesystem::path base;
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && xdg[0] != '\0') {
+        base = std::filesystem::path(xdg) / "vietflow";
+    } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        base = std::filesystem::path(home) / ".config" / "vietflow";
+    } else {
+        return CONFIG_FILE_NAME;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(base, ec);
+    return (base / CONFIG_FILE_NAME).string();
+#endif
 }
 
 bool Config::Load(const std::string& custom_path, bool use_backup) {
     const std::string path = custom_path.empty() ? GetDefaultConfigPath() : custom_path;
     const std::filesystem::path primary(path);
     auto backup = primary;
-    backup += L".bak";
+    backup += ".bak";
     const Config previous = *this;
 
     // A syntactically valid JSON object may still contain invalid types.
@@ -356,15 +412,24 @@ bool Config::Save(const std::string& custom_path) const {
         j["app_profiles"] = profiles;
         j["macros"] = macros;
 
-        ConfigWriteLock lock;
+        const std::filesystem::path target(path);
+        ConfigWriteLock lock(target);
         if (!lock.acquired()) return false;
+#ifdef _WIN32
         const auto now = std::to_wstring(GetTickCount64());
         const auto nonce = std::to_wstring(GetCurrentProcessId()) + L"." + now;
         const auto temp = std::filesystem::path(path).wstring() + L".tmp." + nonce;
         const std::filesystem::path staged(temp);
-        const std::filesystem::path target(path);
         auto backup = target; backup += L".bak";
         auto backupTemp = backup; backupTemp += L".tmp." + nonce;
+#else
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const std::string nonce = std::to_string(getpid()) + "." + std::to_string(now_ms);
+        const std::filesystem::path staged(path + ".tmp." + nonce);
+        auto backup = target; backup += ".bak";
+        auto backupTemp = backup; backupTemp += ".tmp." + nonce;
+#endif
 
         {
             std::ofstream file(staged, std::ios::binary | std::ios::trunc);
@@ -386,6 +451,7 @@ bool Config::Save(const std::string& custom_path) const {
         Config previous;
         if (previous.Load(path, false)) {
             // Backup only a valid previous config; never poison the last good copy.
+#ifdef _WIN32
             if (!CopyFileW(target.c_str(), backupTemp.c_str(), FALSE) ||
                 !FlushFileToDisk(backupTemp) ||
                 !MoveFileExW(backupTemp.c_str(), backup.c_str(),
@@ -395,6 +461,22 @@ bool Config::Save(const std::string& custom_path) const {
                 std::filesystem::remove(backupTemp, ec);
                 return false;
             }
+#else
+            std::error_code ec;
+            std::filesystem::copy_file(target, backupTemp,
+                std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec || !FlushFileToDisk(backupTemp)) {
+                std::filesystem::remove(staged, ec);
+                std::filesystem::remove(backupTemp, ec);
+                return false;
+            }
+            std::filesystem::rename(backupTemp, backup, ec);
+            if (ec) {
+                std::filesystem::remove(staged, ec);
+                std::filesystem::remove(backupTemp, ec);
+                return false;
+            }
+#endif
         } else {
             std::error_code ec;
             const bool exists = std::filesystem::exists(target, ec);
@@ -406,11 +488,21 @@ bool Config::Save(const std::string& custom_path) const {
                 // Keep malformed JSON verbatim for recovery, without
                 // destroying an earlier good .bak or an existing snapshot.
                 auto quarantine = target;
+#ifdef _WIN32
                 quarantine += L".corrupt." + nonce;
                 if (!CopyFileW(target.c_str(), quarantine.c_str(), TRUE)) {
                     std::filesystem::remove(staged, ec);
                     return false;
                 }
+#else
+                quarantine += ".corrupt." + nonce;
+                std::filesystem::copy_file(target, quarantine,
+                    std::filesystem::copy_options::none, ec);
+                if (ec) {
+                    std::filesystem::remove(staged, ec);
+                    return false;
+                }
+#endif
                 if (!FlushFileToDisk(quarantine)) {
                     std::filesystem::remove(staged, ec);
                     std::filesystem::remove(quarantine, ec);
@@ -418,12 +510,21 @@ bool Config::Save(const std::string& custom_path) const {
                 }
             }
         }
+#ifdef _WIN32
         if (!MoveFileExW(staged.c_str(), target.c_str(),
                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             std::error_code ec;
             std::filesystem::remove(staged, ec);
             return false;
         }
+#else
+        std::error_code ec;
+        std::filesystem::rename(staged, target, ec);
+        if (ec) {
+            std::filesystem::remove(staged, ec);
+            return false;
+        }
+#endif
         return true;
     } catch (...) {
         return false;

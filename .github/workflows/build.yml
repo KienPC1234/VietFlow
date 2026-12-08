@@ -179,3 +179,44 @@ jobs:
             dist/version.txt
             dist/latest.json
           if-no-files-found: error
+
+  linux-fcitx5:
+    name: Test & Build Linux (Fcitx5 + ImGui UI)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake pkg-config extra-cmake-modules gettext \
+            libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev \
+            libsdl2-dev libgl-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-fcitx5
+
+      - name: Test and build vietflow-core
+        run: |
+          cargo test -p vietflow-core --locked
+          cargo build --release -p vietflow-core --locked
+
+      - name: Build and test Fcitx5 addon
+        run: |
+          cmake -S platforms/linux_fcitx5 -B platforms/linux_fcitx5/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build platforms/linux_fcitx5/build -j"$(nproc)"
+          ctest --test-dir platforms/linux_fcitx5/build --output-on-failure
+
+      - name: Build Linux Dear ImGui settings UI
+        run: |
+          cmake -S ui_imgui -B ui_imgui/build-linux -DCMAKE_BUILD_TYPE=Release
+          cmake --build ui_imgui/build-linux -j"$(nproc)"

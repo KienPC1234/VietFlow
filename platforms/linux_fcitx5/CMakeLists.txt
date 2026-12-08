@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.16)
-project(vietflow-fcitx5 VERSION 0.1.5 LANGUAGES CXX)
+
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../VERSION" VIETFLOW_VERSION_RAW)
+string(STRIP "${VIETFLOW_VERSION_RAW}" VIETFLOW_VERSION_STR)
+
+project(vietflow-fcitx5 VERSION ${VIETFLOW_VERSION_STR} LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,6 +15,7 @@ find_package(Fcitx5Utils REQUIRED)
 
 set(VIETFLOW_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 set(VIETFLOW_FFI_DIR "${VIETFLOW_ROOT}/ffi")
+set(VIETFLOW_JSON_INCLUDE_DIR "${VIETFLOW_ROOT}/ui_imgui/third_party/nlohmann_json/single_include")
 set(VIETFLOW_CORE_LIB_DIR "${VIETFLOW_ROOT}/target/release" CACHE PATH "Directory containing libvietflow_core")
 
 find_library(VIETFLOW_CORE_LIB
@@ -27,11 +32,27 @@ add_library(vietflow MODULE
 set_target_properties(vietflow PROPERTIES
     PREFIX ""
     OUTPUT_NAME "vietflow"
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
 )
 
 target_include_directories(vietflow PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${VIETFLOW_FFI_DIR}"
+    "${VIETFLOW_JSON_INCLUDE_DIR}"
+)
+
+target_compile_options(vietflow PRIVATE
+    -Wall
+    -Wextra
+    -ffunction-sections
+    -fdata-sections
+)
+
+target_link_options(vietflow PRIVATE
+    -Wl,--gc-sections
+    -Wl,--exclude-libs,ALL
+    $<$<CONFIG:Release>:-Wl,-s>
 )
 
 target_link_libraries(vietflow PRIVATE
@@ -83,6 +104,11 @@ add_executable(vietflow_fcitx5_test
 target_include_directories(vietflow_fcitx5_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${VIETFLOW_FFI_DIR}"
+    "${VIETFLOW_JSON_INCLUDE_DIR}"
+)
+target_compile_options(vietflow_fcitx5_test PRIVATE
+    -Wall
+    -Wextra
 )
 target_compile_definitions(vietflow_fcitx5_test PRIVATE
     VIETFLOW_ADDON_SO_PATH="$<TARGET_FILE:vietflow>"

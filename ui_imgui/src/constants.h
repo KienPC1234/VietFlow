@@ -3,13 +3,16 @@
 
 #pragma once
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#endif
 
 namespace vietflow {
 
+#ifdef _WIN32
 // Windows Message IDs (matching Windows daemon)
 inline constexpr UINT WM_VF_TRAYICON = WM_USER + 101;
 inline constexpr UINT WM_VF_SETTINGS = WM_USER + 102;
@@ -29,6 +32,10 @@ inline constexpr const wchar_t* WINDOW_CLASS_UI = L"VietFlowImGuiWindow";
 // UI Window Titles
 inline constexpr const wchar_t* WINDOW_TITLE_CONVERT = L"VietFlow - Chuy\u1EC3n m\u00E3 v\u0103n b\u1EA3n";
 inline constexpr const wchar_t* WINDOW_TITLE_SETTINGS = L"VietFlow - B\u1EA3ng \u0111i\u1EC1u khi\u1EC3n b\u1ED9 g\u00F5 ti\u1EBFng Vi\u1EC7t";
+#endif
+
+inline constexpr const char* WINDOW_TITLE_SETTINGS_UTF8 = "VietFlow - Bảng điều khiển bộ gõ tiếng Việt";
+inline constexpr const char* WINDOW_TITLE_SETTINGS_UTF8_EN = "VietFlow - Vietnamese Input Method";
 
 // App and Config Path Identifiers
 inline constexpr const char* APP_DIR_NAME = "VietFlow";

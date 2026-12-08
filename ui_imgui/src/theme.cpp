@@ -1,5 +1,11 @@
 #include "theme.h"
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <array>
+#include <cstdio>
+#include <filesystem>
+#endif
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -33,6 +39,7 @@ bool ResolveIsDarkTheme(int ui_theme) {
     if (ui_theme == 1) return true;
     if (ui_theme == 2) return false;
 
+#ifdef _WIN32
     HKEY hKey = nullptr;
     DWORD use_light = 1;
     DWORD size = sizeof(DWORD);
@@ -53,6 +60,34 @@ bool ResolveIsDarkTheme(int ui_theme) {
         return (use_light == 0);
     }
     return true;
+#else
+    if (const char* gtk_theme = std::getenv("GTK_THEME"); gtk_theme != nullptr) {
+        std::string t(gtk_theme);
+        if (t.find("dark") != std::string::npos || t.find("Dark") != std::string::npos) {
+            return true;
+        }
+        if (t.find("light") != std::string::npos || t.find("Light") != std::string::npos) {
+            return false;
+        }
+    }
+    FILE* pipe = popen("gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null", "r");
+    if (pipe != nullptr) {
+        char buf[128] = {};
+        if (std::fgets(buf, sizeof(buf), pipe) != nullptr) {
+            pclose(pipe);
+            std::string out(buf);
+            if (out.find("prefer-light") != std::string::npos || out.find("default") != std::string::npos) {
+                return false;
+            }
+            if (out.find("prefer-dark") != std::string::npos) {
+                return true;
+            }
+        } else {
+            pclose(pipe);
+        }
+    }
+    return true;
+#endif
 }
 
 bool IsDarkTheme() {
@@ -128,6 +163,13 @@ void SetupFonts(ImGuiIO& io, float dpi_scale) {
     text_ranges.clear();
     text_builder.BuildRanges(&text_ranges);
 
+    ImFont* base_font = nullptr;
+    ImFontConfig text_cfg;
+    text_cfg.OversampleH = 3;
+    text_cfg.OversampleV = 2;
+    text_cfg.PixelSnapH = true;
+
+#ifdef _WIN32
     // 1. Primary UI font: Windows Segoe UI with pixel-snapped stems and 3x2 oversampling
     // so stacked Vietnamese diacritics stay separated and crisp in grayscale D3D11 rendering.
     wchar_t win_dir[MAX_PATH] = {};
@@ -142,11 +184,6 @@ void SetupFonts(ImGuiIO& io, float dpi_scale) {
         }
     }
 
-    ImFont* base_font = nullptr;
-    ImFontConfig text_cfg;
-    text_cfg.OversampleH = 3;
-    text_cfg.OversampleV = 2;
-    text_cfg.PixelSnapH = true;
     // Optical vertical center for Segoe UI inside buttons/tabs
     text_cfg.GlyphOffset = ImVec2(0.0f, -0.8f * dpi_scale);
 
@@ -158,6 +195,29 @@ void SetupFonts(ImGuiIO& io, float dpi_scale) {
         base_font = io.Fonts->AddFontFromFileTTF(
             semibold_path.c_str(), 17.5f * dpi_scale, &text_cfg, text_ranges.Data);
     }
+#else
+    // 1. Primary UI font on Linux: clean system sans font with full Vietnamese diacritics.
+    static const std::array<const char*, 9> kLinuxFonts = {
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/ubuntu/UbuntuSans[wdth,wght].ttf",
+        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+        "/usr/share/fonts/opentype/cantarell/Cantarell-Regular.otf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+    };
+    text_cfg.RasterizerMultiply = 1.08f;
+    for (const char* candidate : kLinuxFonts) {
+        std::error_code ec;
+        if (std::filesystem::exists(candidate, ec)) {
+            base_font = io.Fonts->AddFontFromFileTTF(
+                candidate, 17.0f * dpi_scale, &text_cfg, text_ranges.Data);
+            if (base_font) break;
+        }
+    }
+#endif
 
     if (base_font && s_embedded_font_data && s_embedded_font_size > 0) {
         // Merge proportional Nerd Font icons cleanly into Segoe UI with matched optical cap-center

@@ -5,6 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ADDON_DIR="${ROOT_DIR}/platforms/linux_fcitx5"
 BUILD_DIR="${ADDON_DIR}/build"
+UI_DIR="${ROOT_DIR}/ui_imgui"
+UI_BUILD_DIR="${UI_DIR}/build-linux"
 INSTALL_PREFIX="/usr"
 INSTALL_DEPS=1
 AUTO_RUSTUP=1
@@ -114,6 +116,8 @@ if [[ "${DO_UNINSTALL}" -eq 1 ]]; then
         "${ADDON_LIBDIR}/vietflow.so" \
         "${PKG_DATADIR}/addon/vietflow.conf" \
         "${PKG_DATADIR}/inputmethod/vietflow.conf" \
+        "${INSTALL_PREFIX}/bin/vietflow-settings" \
+        "${INSTALL_PREFIX}/share/applications/vietflow-settings.desktop" \
         "${INSTALL_PREFIX}/share/icons/hicolor/"*"/apps/fcitx-vietflow.png"
     if command -v gtk-update-icon-cache >/dev/null 2>&1; then
         run_as_root gtk-update-icon-cache -f -t "${INSTALL_PREFIX}/share/icons/hicolor" >/dev/null 2>&1 || true
@@ -133,10 +137,11 @@ install_system_deps() {
             build-essential cmake pkg-config curl ca-certificates
             extra-cmake-modules gettext
             libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev
+            libsdl2-dev libgl-dev dbus-bin
             fcitx5 fcitx5-config-qt fcitx5-frontend-gtk3 fcitx5-frontend-qt5
         )
         local optional_pkgs=(
-            im-config fcitx5-frontend-gtk2 fcitx5-frontend-gtk4 fcitx5-frontend-qt6
+            im-config zenity fcitx5-frontend-gtk2 fcitx5-frontend-gtk4 fcitx5-frontend-qt6
         )
         local install_pkgs=("${required_pkgs[@]}")
         local pkg
@@ -155,7 +160,8 @@ install_system_deps() {
         run_as_root dnf install -y \
             gcc-c++ make cmake pkgconf-pkg-config curl ca-certificates \
             extra-cmake-modules gettext \
-            fcitx5-devel fcitx5 fcitx5-configtool \
+            fcitx5-devel SDL2-devel mesa-libGL-devel dbus-tools zenity \
+            fcitx5 fcitx5-configtool \
             fcitx5-gtk fcitx5-qt
         return 0
     fi
@@ -165,6 +171,7 @@ install_system_deps() {
         run_as_root pacman -Sy --needed --noconfirm \
             base-devel cmake pkgconf curl ca-certificates \
             extra-cmake-modules gettext \
+            sdl2 libglvnd dbus zenity \
             fcitx5 fcitx5-configtool fcitx5-gtk fcitx5-qt
         return 0
     fi
@@ -174,7 +181,8 @@ install_system_deps() {
         run_as_root zypper --non-interactive install \
             gcc-c++ make cmake pkg-config curl ca-certificates \
             extra-cmake-modules gettext-tools \
-            fcitx5-devel fcitx5 fcitx5-configtool \
+            fcitx5-devel libSDL2-devel Mesa-libGL-devel dbus-1 zenity \
+            fcitx5 fcitx5-configtool \
             fcitx5-gtk3 fcitx5-qt5
         return 0
     fi
@@ -192,10 +200,10 @@ export PATH="${BUILD_HOME}/.cargo/bin:${PATH}"
 
 check_rust_version() {
     local ver major minor
-    if ! command -v rustc >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then
+    if ! run_as_build_user bash -c 'command -v rustc >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1'; then
         return 1
     fi
-    ver="$(rustc --version | awk '{print $2}')"
+    ver="$(run_as_build_user rustc --version | awk '{print $2}')"
     major="${ver%%.*}"
     minor="${ver#*.}"
     minor="${minor%%.*}"
@@ -228,7 +236,7 @@ fi
 log_info "[3/5] Building vietflow-core (release)..."
 run_as_build_user cargo build --release -p vietflow-core --manifest-path "${ROOT_DIR}/Cargo.toml"
 
-log_info "[4/5] Configuring and building Fcitx5 addon..."
+log_info "[4/6] Configuring and building Fcitx5 addon..."
 if [[ -f "${BUILD_DIR}/CMakeCache.txt" ]]; then
     CACHED_PREFIX="$(grep -E '^CMAKE_INSTALL_PREFIX:PATH=' "${BUILD_DIR}/CMakeCache.txt" | cut -d= -f2- || true)"
     if [[ -n "${CACHED_PREFIX}" && "${CACHED_PREFIX}" != "${INSTALL_PREFIX}" ]]; then
@@ -242,8 +250,22 @@ run_as_build_user cmake -S "${ADDON_DIR}" -B "${BUILD_DIR}" \
     -DCMAKE_INSTALL_PREFIX="${INSTALL_PREFIX}"
 run_as_build_user cmake --build "${BUILD_DIR}" -j"$(nproc)"
 
-log_info "[5/5] Installing Fcitx5 addon to ${INSTALL_PREFIX}..."
+log_info "[5/6] Configuring and building Dear ImGui settings UI (vietflow-settings)..."
+if [[ -f "${UI_BUILD_DIR}/CMakeCache.txt" ]]; then
+    CACHED_UI_PREFIX="$(grep -E '^CMAKE_INSTALL_PREFIX:PATH=' "${UI_BUILD_DIR}/CMakeCache.txt" | cut -d= -f2- || true)"
+    if [[ -n "${CACHED_UI_PREFIX}" && "${CACHED_UI_PREFIX}" != "${INSTALL_PREFIX}" ]]; then
+        rm -rf "${UI_BUILD_DIR}"
+    fi
+fi
+
+run_as_build_user cmake -S "${UI_DIR}" -B "${UI_BUILD_DIR}" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="${INSTALL_PREFIX}"
+run_as_build_user cmake --build "${UI_BUILD_DIR}" -j"$(nproc)"
+
+log_info "[6/6] Installing Fcitx5 addon and vietflow-settings to ${INSTALL_PREFIX}..."
 run_as_root cmake --install "${BUILD_DIR}"
+run_as_root cmake --install "${UI_BUILD_DIR}"
 
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     run_as_root gtk-update-icon-cache -f -t "${INSTALL_PREFIX}/share/icons/hicolor" >/dev/null 2>&1 || true
@@ -260,12 +282,12 @@ fi
 
 cat <<EOF
 
-VietFlow Fcitx5 addon installed successfully.
+VietFlow Fcitx5 addon and Dear ImGui Settings UI installed successfully.
 
 Next steps:
   1. Ensure Fcitx5 is your active input method framework:
        - On Debian/Ubuntu-based distros: im-config -n fcitx5
        - Otherwise set GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx XMODIFIERS=@im=fcitx (or enable Fcitx5 in your Wayland compositor settings).
   2. Log out and log back in (or run: fcitx5 -r -d).
-  3. Open "Fcitx 5 Configuration" (fcitx5-configtool) and add "VietFlow".
+  3. Add "VietFlow" once in Fcitx5, then configure everything via "VietFlow Settings" (from App Launcher, Fcitx5 tray menu, or 'vietflow-settings').
 EOF

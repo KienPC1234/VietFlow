@@ -58,18 +58,18 @@ XMODIFIERS=@im=fcitx
 - **KDE Plasma / Sway / Hyprland**: Select **Fcitx 5** as the Virtual Keyboard / Input Method in your compositor or system settings instead of forcing `GTK_IM_MODULE=fcitx`.
 - **Chromium / Google Chrome / Electron (VS Code, Discord, Obsidian)**: If running under native Wayland (`--ozone-platform=wayland`), pass `--enable-wayland-ime` (or add it to `~/.config/chrome-flags.conf` / `~/.config/electron-flags.conf`).
 
-### Adding VietFlow to Fcitx5
+### Adding & Configuring VietFlow
 
-1. Open **Fcitx 5 Configuration** (`fcitx5-configtool`).
-2. Search for **VietFlow** in the right-hand Available Input Method list and move it to Current Input Method.
-3. Click the configure icon next to **VietFlow** to customize:
-   - Input Method (`Telex`, `VNI`, `VIQR`, `Simple Telex`, `Simple Telex 2`, `Telex + VNI`)
-   - Output Charset (`Unicode (NFC)`, `Unicode Composite (NFD)`, `TCVN3 (ABC)`, `VNI Windows`, `VIQR`)
-   - Spell Check, Modern Tone Placement (`oà`, `uý`), Auto-Restore English Words, Free Tone Marking, Fix Shift Lag
-   - Macros (including `@date`, `@time`, `@datetime`, `@tab`, `@newline`, `@clipboard`)
-   - Custom English Words, Removed English Words, Foreign Initials
+1. Open **Fcitx 5 Configuration** (`fcitx5-configtool`) once to add **VietFlow** to Current Input Method.
+2. Open **VietFlow Settings** (`vietflow-settings`, from your App Launcher, or from the Fcitx5 system tray menu -> **VietFlow Settings**) to configure everything with the native Dear ImGui UI:
+   - Input Method (`Telex`, `VNI`, `VIQR`, `Simple Telex`, `Simple Telex 2`, `Telex + VNI`) & Output Charset
+   - Switch Key (`Ctrl + Shift`, `Alt + Z`, presets, or custom shortcut recorder)
+   - Spell Check, Modern Tone Placement (`oà`, `uỳ`), Auto-Restore English Words, Free Tone Marking, Fix Shift Lag, Auto-Switch E/V, Pause AutoSwitch after Manual Toggle, Word Timeout
+   - Excluded Apps, Auto-Exclude Terminals, Remember E/V per App, and Per-App Profiles
+   - Macros (including `@date`, `@time`, `@datetime`, `@tab`, `@newline`, `@clipboard`, CSV/TSV import & export)
+   - English Dictionary Manager & Foreign Initials
 
-Configuration is persisted at `~/.config/fcitx5/conf/vietflow.conf` and reloads immediately on save.
+Configuration is persisted at `~/.config/vietflow/vietflow_config.json` and hot-reloads in Fcitx5 immediately over D-Bus on save (with automatic fallback to `~/.config/fcitx5/conf/vietflow.conf` if no JSON file exists yet).
 
 ## 3. Macro `@clipboard` Dependency
 

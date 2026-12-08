@@ -3,9 +3,17 @@
 #include "constants.h"
 #include "theme.h"
 #include <imgui.h>
+#ifdef _WIN32
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#else
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cfloat>
@@ -18,12 +26,14 @@
 #define VIETFLOW_VERSION "0.1.0"
 #endif
 
+#ifdef _WIN32
 extern "C" void vf_play_notification_sound();
 extern "C" bool vf_is_tsf_present();
 extern "C" bool vf_is_tsf_registered();
 extern "C" bool vf_register_tsf();
 extern "C" bool vf_unregister_tsf();
 extern "C" bool vf_reinstall_tsf();
+#endif
 extern "C" size_t vf_english_keywords(uint8_t* out, size_t out_cap);
 
 namespace vietflow {
@@ -106,6 +116,91 @@ static long long ConfigMtime(const std::string& path) {
     return static_cast<long long>(t.time_since_epoch().count());
 }
 
+static void CopyStrToBuf(char* dst, size_t dst_size, const std::string& src) {
+    if (!dst || dst_size == 0) return;
+    const size_t n = (std::min)(src.size(), dst_size - 1);
+    std::memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+}
+
+#ifndef _WIN32
+static void LinuxOpenPathOrUrl(const std::string& target) {
+    if (target.empty()) return;
+    const pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        setsid();
+        const pid_t grand = fork();
+        if (grand == 0) {
+            const int dev_null = open("/dev/null", O_RDWR);
+            if (dev_null >= 0) {
+                dup2(dev_null, STDIN_FILENO);
+                dup2(dev_null, STDOUT_FILENO);
+                dup2(dev_null, STDERR_FILENO);
+                if (dev_null > STDERR_FILENO) close(dev_null);
+            }
+            const char* argv[] = {"xdg-open", target.c_str(), nullptr};
+            execvp(argv[0], const_cast<char* const*>(argv));
+            _exit(127);
+        }
+        _exit(0);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+}
+
+static std::string RunZenityFileDialog(const std::vector<std::string>& args) {
+    int fds[2] = {-1, -1};
+    if (pipe2(fds, O_CLOEXEC) != 0) return {};
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return {};
+    }
+    if (pid == 0) {
+        dup2(fds[1], STDOUT_FILENO);
+        const int dev_null = open("/dev/null", O_RDWR);
+        if (dev_null >= 0) {
+            dup2(dev_null, STDIN_FILENO);
+            dup2(dev_null, STDERR_FILENO);
+            if (dev_null > STDERR_FILENO) close(dev_null);
+        }
+        close(fds[0]);
+        close(fds[1]);
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    close(fds[1]);
+    std::string out;
+    char buf[512];
+    ssize_t n = 0;
+    while ((n = read(fds[0], buf, sizeof(buf))) > 0) {
+        out.append(buf, static_cast<size_t>(n));
+    }
+    close(fds[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return {};
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return out;
+}
+#endif
+
+static void CloseUiWindow(void* hwnd) {
+    if (!hwnd) return;
+#ifdef _WIN32
+    PostMessageW((HWND)hwnd, WM_CLOSE, 0, 0);
+#else
+    RequestAppWindowClose(hwnd);
+#endif
+}
+
+#ifdef _WIN32
 static std::string PickIconFile(const std::string& current, bool english) {
     OPENFILENAMEW ofn = { sizeof(ofn) };
     wchar_t file[MAX_PATH] = { 0 };
@@ -129,8 +224,10 @@ static std::string PickIconFile(const std::string& current, bool english) {
     path.resize((size_t)len - 1);
     return path;
 }
+#endif
 
 static std::string PickMacroFile(bool save, bool english) {
+#ifdef _WIN32
     OPENFILENAMEW ofn = { sizeof(ofn) };
     wchar_t file[MAX_PATH] = { 0 };
     if (save) wcscpy_s(file, L"vietflow-macros.tsv");
@@ -150,6 +247,20 @@ static std::string PickMacroFile(bool save, bool english) {
     WideCharToMultiByte(CP_UTF8, 0, file, -1, &path[0], len, nullptr, nullptr);
     path.resize((size_t)len - 1);
     return path;
+#else
+    std::vector<std::string> args = {
+        "zenity", "--file-selection",
+        "--title", english ? (save ? "Export Macros" : "Import Macros")
+                           : (save ? "Xuất danh sách gõ tắt" : "Nhập danh sách gõ tắt"),
+        "--file-filter", "*.tsv *.txt *.csv"
+    };
+    if (save) {
+        args.push_back("--save");
+        args.push_back("--confirm-overwrite");
+        args.push_back("--filename=vietflow-macros.tsv");
+    }
+    return RunZenityFileDialog(args);
+#endif
 }
 
 static size_t ImportMacros(const std::string& path, std::map<std::string, std::string>& macros) {
@@ -177,6 +288,7 @@ static size_t ExportMacros(const std::string& path, const std::map<std::string, 
 
 // Returns 0 while waiting, 1 when a combination was captured, 2 on Esc.
 static int PollHotkey(std::string& out) {
+#ifdef _WIN32
     if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) return 2;
 
     const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -226,12 +338,64 @@ static int PollHotkey(std::string& out) {
     if (win) out += "Win + ";
     out += key;
     return 1;
+#else
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) return 2;
+
+    const ImGuiIO& io = ImGui::GetIO();
+    const bool ctrl = io.KeyCtrl;
+    const bool alt = io.KeyAlt;
+    const bool shift = io.KeyShift;
+    const bool win = io.KeySuper;
+
+    struct KeyDef { ImGuiKey key; const char* name; };
+    static const KeyDef keys[] = {
+        { ImGuiKey_Space, "Space" }, { ImGuiKey_CapsLock, "CapsLock" }, { ImGuiKey_Tab, "Tab" },
+        { ImGuiKey_GraveAccent, "~" },
+        { ImGuiKey_F1, "F1" }, { ImGuiKey_F2, "F2" }, { ImGuiKey_F3, "F3" }, { ImGuiKey_F4, "F4" },
+        { ImGuiKey_F5, "F5" }, { ImGuiKey_F6, "F6" }, { ImGuiKey_F7, "F7" }, { ImGuiKey_F8, "F8" },
+        { ImGuiKey_F9, "F9" }, { ImGuiKey_F10, "F10" }, { ImGuiKey_F11, "F11" }, { ImGuiKey_F12, "F12" },
+    };
+
+    std::string key;
+    for (const auto& def : keys) {
+        if (ImGui::IsKeyPressed(def.key)) {
+            key = def.name;
+            break;
+        }
+    }
+    if (key.empty()) {
+        for (int i = 0; i < 26; ++i) {
+            if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(ImGuiKey_A + i))) {
+                key = std::string(1, static_cast<char>('A' + i));
+                break;
+            }
+        }
+    }
+    if (key.empty()) {
+        for (int i = 0; i < 10; ++i) {
+            if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(ImGuiKey_0 + i))) {
+                key = std::string(1, static_cast<char>('0' + i));
+                break;
+            }
+        }
+    }
+    if (key.empty()) return 0;
+
+    out.clear();
+    if (ctrl) out += "Ctrl + ";
+    if (alt) out += "Alt + ";
+    if (shift) out += "Shift + ";
+    if (win) out += "Win + ";
+    out += key;
+    return 1;
+#endif
 }
 
 static std::vector<RunningApp> GetRunningApps() {
     std::vector<RunningApp> apps;
     std::map<std::string, std::string> seen;
 
+#ifdef _WIN32
     EnumWindows([](HWND hwnd, LPARAM lParam) -> BOOL {
         if (!IsWindowVisible(hwnd)) return TRUE;
         int len = GetWindowTextLengthW(hwnd);
@@ -274,6 +438,49 @@ static std::vector<RunningApp> GetRunningApps() {
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&seen));
+#else
+    const uid_t my_uid = getuid();
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc", ec)) {
+        if (!entry.is_directory(ec)) continue;
+        const std::string name = entry.path().filename().string();
+        if (name.empty() || !std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+            continue;
+        }
+        struct stat st {};
+        if (stat(entry.path().c_str(), &st) != 0 || st.st_uid != my_uid) {
+            continue;
+        }
+        std::string exe;
+        std::error_code exe_ec;
+        auto exe_target = std::filesystem::read_symlink(entry.path() / "exe", exe_ec);
+        if (!exe_ec && !exe_target.empty()) {
+            exe = exe_target.filename().string();
+        }
+        if (exe.empty()) {
+            std::ifstream comm_file(entry.path() / "comm");
+            if (!std::getline(comm_file, exe) || exe.empty()) continue;
+        }
+        LowerAsciiInPlace(exe);
+        if (exe == "vietflow-settings" || exe == "fcitx5" || exe == "systemd" ||
+            exe == "dbus-daemon" || exe == "bash" || exe == "sh" || exe == "zsh") {
+            continue;
+        }
+        std::ifstream cmd_file(entry.path() / "cmdline", std::ios::binary);
+        std::string cmdline((std::istreambuf_iterator<char>(cmd_file)), std::istreambuf_iterator<char>());
+        for (char& ch : cmdline) {
+            if (ch == '\0') ch = ' ';
+        }
+        cmdline = TrimString(cmdline);
+        if (cmdline.size() > 96) {
+            cmdline.resize(96);
+            cmdline += "...";
+        }
+        if (seen.find(exe) == seen.end()) {
+            seen[exe] = cmdline;
+        }
+    }
+#endif
 
     for (const auto& [exe, title] : seen) {
         apps.push_back({ exe, title });
@@ -285,6 +492,7 @@ static std::vector<RunningApp> GetRunningApps() {
 }
 
 static bool CheckIsProcessElevated() {
+#ifdef _WIN32
     BOOL elevated = FALSE;
     HANDLE hToken = NULL;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
@@ -296,6 +504,9 @@ static bool CheckIsProcessElevated() {
         CloseHandle(hToken);
     }
     return elevated != FALSE;
+#else
+    return true;
+#endif
 }
 
 UiManager::UiManager(const std::string& config_path, bool convert_mode, void* hwnd)
@@ -311,8 +522,8 @@ UiManager::UiManager(const std::string& config_path, bool convert_mode, void* hw
 }
 
 void UiManager::SyncTextBuffersFromConfig() {
-    strncpy_s(foreign_initials_buf_, sizeof(foreign_initials_buf_), config_.foreign_initials.c_str(), sizeof(foreign_initials_buf_) - 1);
-    strncpy_s(hotkey_settings_buf_, sizeof(hotkey_settings_buf_), config_.hotkey_settings.c_str(), sizeof(hotkey_settings_buf_) - 1);
+    CopyStrToBuf(foreign_initials_buf_, sizeof(foreign_initials_buf_), config_.foreign_initials);
+    CopyStrToBuf(hotkey_settings_buf_, sizeof(hotkey_settings_buf_), config_.hotkey_settings);
 }
 
 void UiManager::SaveConfig() {
@@ -324,19 +535,21 @@ void UiManager::SaveConfig() {
     if (on_saved_cb_) {
         on_saved_cb_();
     }
+#ifdef _WIN32
     // Notify running daemon
     HWND hwnd = FindWindowW(WINDOW_CLASS_DAEMON, WINDOW_TITLE_DAEMON);
     if (hwnd) {
         PostMessageW(hwnd, WM_VF_RELOAD_CONFIG, 0, 0);
     }
+#endif
 }
 
 void UiManager::ResetToDefaults() {
     const bool keep_compact = config_.compact_mode;
     config_ = Config();
     config_.compact_mode = keep_compact;
-    strncpy_s(foreign_initials_buf_, config_.foreign_initials.c_str(), sizeof(foreign_initials_buf_) - 1);
-    strncpy_s(hotkey_settings_buf_, config_.hotkey_settings.c_str(), sizeof(hotkey_settings_buf_) - 1);
+    CopyStrToBuf(foreign_initials_buf_, sizeof(foreign_initials_buf_), config_.foreign_initials);
+    CopyStrToBuf(hotkey_settings_buf_, sizeof(hotkey_settings_buf_), config_.hotkey_settings);
     ApplyUserThemeAndMode(false);
     SaveConfig();
 }
@@ -344,8 +557,14 @@ void UiManager::ResetToDefaults() {
 void UiManager::ApplyUserThemeAndMode(bool mode_changed) {
     ApplyTheme(UiScale(), config_.ui_theme);
     if (hwnd_) {
+#ifdef _WIN32
         SyncWindowThemeChrome((HWND)hwnd_, config_.ui_theme);
         SetWindowCompactMode((HWND)hwnd_, config_.compact_mode, mode_changed);
+#else
+        SyncWindowThemeChrome(hwnd_, config_.ui_theme);
+        SyncWindowTitle(hwnd_, config_.ui_language);
+        SetWindowCompactMode(hwnd_, config_.compact_mode, mode_changed);
+#endif
     }
 }
 
@@ -363,8 +582,13 @@ static void EndPageScroll() {
 // DLL is present and registered, it is active. There is no separate opt-in, so
 // unregistering immediately restores the normal hook controls in the UI.
 void UiManager::RefreshTsfState() {
+#ifdef _WIN32
     tsf_present_ = vf_is_tsf_present();
     tsf_registered_ = tsf_present_ && vf_is_tsf_registered();
+#else
+    tsf_present_ = false;
+    tsf_registered_ = false;
+#endif
 }
 
 bool UiManager::TsfActive() const {
@@ -468,9 +692,7 @@ void UiManager::Render() {
     if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
         if (!recording_hotkey_ && recording_hotkey_target_ == 0 && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
             SaveConfig();
-            if (hwnd_) {
-                PostMessageW((HWND)hwnd_, WM_CLOSE, 0, 0);
-            }
+            CloseUiWindow(hwnd_);
         }
     }
 
@@ -484,7 +706,7 @@ void UiManager::Render() {
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(NF_KEYBOARD " VietFlow " VIETFLOW_VERSION);
     ImGui::SameLine();
-    ImGui::TextDisabled(T("- Bộ gõ tiếng Việt", "- Vietnamese IME"));
+    ImGui::TextDisabled("%s", T("- Bộ gõ tiếng Việt", "- Vietnamese IME"));
 
     const char* save_btn_label = T(NF_SAVE " Lưu & Đóng (Esc)", NF_SAVE " Save & Close (Esc)");
     float save_btn_w = ImGui::CalcTextSize(save_btn_label).x + ImGui::GetStyle().FramePadding.x * 2.0f + Px(8.0f);
@@ -536,9 +758,7 @@ void UiManager::Render() {
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.99f, 1.00f, 1.0f));
     if (ImGui::Button(save_btn_label, ImVec2(save_btn_w, Px(30.0f)))) {
         SaveConfig();
-        if (hwnd_) {
-            PostMessageW((HWND)hwnd_, WM_CLOSE, 0, 0);
-        }
+        CloseUiWindow(hwnd_);
     }
     ImGui::PopStyleColor(4);
 
@@ -575,12 +795,14 @@ void UiManager::Render() {
             ImGui::EndTabItem();
         }
 
+#ifdef _WIN32
         if (ImGui::BeginTabItem(T(NF_PAINT " Biểu tượng###TabTrayIcon", NF_PAINT " Tray Icon###TabTrayIcon"))) {
             BeginPageScroll();
             PageTrayIcon();
             EndPageScroll();
             ImGui::EndTabItem();
         }
+#endif
 
         if (ImGui::BeginTabItem(T(NF_INFO " Thông tin###TabAbout", NF_INFO " About###TabAbout"))) {
             BeginPageScroll();
@@ -703,6 +925,9 @@ void UiManager::RenderCompact() {
     ImGui::SetNextItemWidth(lang_combo_w);
     const char* compact_langs[] = { "Tiếng Việt", "English" };
     if (ImGui::Combo("##CompactLangCombo", &config_.ui_language, compact_langs, IM_ARRAYSIZE(compact_langs))) {
+#ifndef _WIN32
+        SyncWindowTitle(hwnd_, config_.ui_language);
+#endif
         SaveConfig();
     }
     if (ImGui::IsItemHovered()) {
@@ -721,8 +946,13 @@ void UiManager::RenderCompact() {
     }
     ImGui::PopStyleColor(4);
     if (ImGui::IsItemHovered()) {
+#ifdef _WIN32
         ImGui::SetTooltip("%s", T("Mở bảng điều khiển đầy đủ 6 tab: Gõ tắt, Loại trừ ứng dụng, TSF, Biểu tượng...",
                                   "Open full 6-tab panel: Macros, App Exclusions, TSF, Tray Icon..."));
+#else
+        ImGui::SetTooltip("%s", T("Mở bảng điều khiển đầy đủ 5 tab: Gõ tiếng Việt, Ứng dụng, Gõ tắt, Thông tin...",
+                                  "Open full 5-tab panel: Typing, Apps, Macros, About..."));
+#endif
     }
 
     ImGui::Spacing();
@@ -840,7 +1070,9 @@ void UiManager::RenderCompact() {
         if (ImGui::Button("##CompactEVToggle", ImVec2(ev_btn_w, ev_btn_h)) && !tsf_active) {
             config_.enabled = !config_.enabled;
             SaveConfig();
+#ifdef _WIN32
             if (config_.notification_sound) vf_play_notification_sound();
+#endif
         }
         const ImVec2 ev_min = ImGui::GetItemRectMin();
         const ImVec2 ev_max = ImGui::GetItemRectMax();
@@ -896,9 +1128,17 @@ void UiManager::RenderCompact() {
                                    T("Tự nhận diện từ tiếng Anh / tiếng Việt đang gõ để chuyển ngôn ngữ tức thì.",
                                      "Automatically detects English/Vietnamese words while typing and switches mode."), 1);
             ImGui::TableSetColumnIndex(1);
+#ifdef _WIN32
             HandleVniGuardedToggle(T("Tự chuyển E khi chơi game", "Auto English in Games"), &config_.auto_detect_game_mode,
                                    T("Tự động chuyển sang [E] khi phát hiện game hoặc thao tác điều khiển WASD.",
                                      "Automatically switches to [E] when gaming or holding WASD movement keys."), 2);
+#else
+            if (CheckboxHelp(T("Đặt dấu oà, uỳ (kiểu mới)", "Modern Tone Style (oà, uỳ)"), &config_.modern_style,
+                             T("Đặt dấu thanh trên nguyên âm sau (oà, uỳ thay vì òa, ùy).",
+                               "Place tone marks on the second vowel (oà, uỳ instead of òa, ùy)."))) {
+                SaveConfig();
+            }
+#endif
 
             ImGui::TableNextRow(ImGuiTableRowFlags_None, Px(34.0f));
             ImGui::TableSetColumnIndex(0);
@@ -916,11 +1156,19 @@ void UiManager::RenderCompact() {
 
             ImGui::TableNextRow(ImGuiTableRowFlags_None, Px(34.0f));
             ImGui::TableSetColumnIndex(0);
+#ifdef _WIN32
             if (CheckboxHelp(T("Khởi động cùng Windows", "Start with Windows"), &config_.start_with_windows,
                              T("Tự động chạy VietFlow khi đăng nhập máy.",
                                "Automatically launch VietFlow when signing into Windows."))) {
                 SaveConfig();
             }
+#else
+            if (CheckboxHelp(T("Cho phép gõ tự do", "Free Tone Placement"), &config_.free_marking,
+                             T("Bỏ dấu tự do ở bất kỳ vị trí nào trong từ.",
+                               "Allow typing tone and diacritic marks anywhere within a word."))) {
+                SaveConfig();
+            }
+#endif
             ImGui::TableSetColumnIndex(1);
             if (CheckboxHelp(T("Bật gõ tắt (Macro)", "Enable Macros"), &config_.enable_macro,
                              T("Bật bảng gõ tắt (chỉnh danh sách trong nút Mở rộng >>).",
@@ -979,7 +1227,11 @@ void UiManager::RenderCompact() {
         }
         if (ImGui::IsItemHovered()) {
             const char* theme_tips[] = {
+#ifdef _WIN32
                 T("Giao diện: Tự động (theo Windows) - Bấm để chuyển", "Theme: System (Windows) - Click to switch"),
+#else
+                T("Giao diện: Tự động (theo hệ thống) - Bấm để chuyển", "Theme: System - Click to switch"),
+#endif
                 T("Giao diện: Tối - Bấm để chuyển", "Theme: Dark - Click to switch"),
                 T("Giao diện: Sáng - Bấm để chuyển", "Theme: Light - Click to switch")
             };
@@ -1002,6 +1254,7 @@ void UiManager::RenderCompact() {
         ImGui::SetTooltip("%s", T("Khôi phục cấu hình gốc.", "Reset settings to defaults."));
     }
 
+#ifdef _WIN32
     if (!is_running_as_admin_) {
         ImGui::SameLine(0.0f, Px(8.0f));
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.41f, 0.08f, 1.0f));
@@ -1013,9 +1266,7 @@ void UiManager::RenderCompact() {
             HWND hwndDaemon = FindWindowW(WINDOW_CLASS_DAEMON, WINDOW_TITLE_DAEMON);
             if (hwndDaemon) {
                 PostMessageW(hwndDaemon, WM_COMMAND, IDM_VF_RESTART_ADMIN, 0);
-                if (hwnd_) {
-                    PostMessageW((HWND)hwnd_, WM_CLOSE, 0, 0);
-                }
+                CloseUiWindow(hwnd_);
             }
         }
         ImGui::PopStyleColor(5);
@@ -1024,6 +1275,7 @@ void UiManager::RenderCompact() {
                                       "Restart as Administrator to type in elevated apps and games."));
         }
     }
+#endif
 
     const float close_w = Px(148.0f);
     ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - close_w);
@@ -1034,9 +1286,7 @@ void UiManager::RenderCompact() {
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.99f, 0.99f, 1.00f, 1.0f));
     if (ImGui::Button(T("Lưu & Đóng (Esc)", "Save & Close (Esc)"), ImVec2(close_w, footer_btn_h))) {
         SaveConfig();
-        if (hwnd_) {
-            PostMessageW((HWND)hwnd_, WM_CLOSE, 0, 0);
-        }
+        CloseUiWindow(hwnd_);
     }
     ImGui::PopStyleColor(5);
 }
@@ -1075,13 +1325,16 @@ void UiManager::PageOverview() {
         if (ImGui::Button(status_text, ImVec2(0.0f, Px(30.0f)))) {
             config_.enabled = !config_.enabled;
             SaveConfig();
+#ifdef _WIN32
             if (config_.notification_sound) {
                 vf_play_notification_sound();
             }
+#endif
         }
         ImGui::PopStyleColor(2);
     }
 
+#ifdef _WIN32
     // Administrator elevation status badge and 1-click relaunch button
     ImGui::SameLine(0.0f, Px(16.0f));
     if (is_running_as_admin_) {
@@ -1100,9 +1353,7 @@ void UiManager::PageOverview() {
             HWND hwndDaemon = FindWindowW(WINDOW_CLASS_DAEMON, WINDOW_TITLE_DAEMON);
             if (hwndDaemon) {
                 PostMessageW(hwndDaemon, WM_COMMAND, IDM_VF_RESTART_ADMIN, 0);
-                if (hwnd_) {
-                    PostMessageW((HWND)hwnd_, WM_CLOSE, 0, 0);
-                }
+                CloseUiWindow(hwnd_);
             }
         }
         ImGui::PopStyleColor(2);
@@ -1111,6 +1362,7 @@ void UiManager::PageOverview() {
                                       "Restart as Administrator to type in elevated apps and games."));
         }
     }
+#endif
     ImGui::PopStyleColor();
 
     ImGui::Spacing();
@@ -1248,66 +1500,22 @@ void UiManager::PageOverview() {
 
         // Interactive Key Recorder
         if (recording_hotkey_) {
-            bool is_ctrl  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-            bool is_alt   = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-            bool is_shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-            bool is_win   = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) || ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
-
-            if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
+            std::string captured_hotkey;
+            const int poll_res = PollHotkey(captured_hotkey);
+            if (poll_res == 2) {
                 recording_hotkey_ = false;
-            }
-
-            std::string live_held;
-            if (is_ctrl) live_held += "Ctrl + ";
-            if (is_alt) live_held += "Alt + ";
-            if (is_shift) live_held += "Shift + ";
-            if (is_win) live_held += "Win + ";
-
-            struct KeyDef { int vk; const char* name; };
-            static const KeyDef s_keys[] = {
-                { VK_SPACE, "Space" }, { VK_CAPITAL, "CapsLock" }, { VK_TAB, "Tab" },
-                { 0xC0, "~" },
-                { VK_F1, "F1" }, { VK_F2, "F2" }, { VK_F3, "F3" }, { VK_F4, "F4" },
-                { VK_F5, "F5" }, { VK_F6, "F6" }, { VK_F7, "F7" }, { VK_F8, "F8" },
-                { VK_F9, "F9" }, { VK_F10, "F10" }, { VK_F11, "F11" }, { VK_F12, "F12" },
-            };
-
-            std::string triggered_key;
-            for (const auto& kd : s_keys) {
-                if ((GetAsyncKeyState(kd.vk) & 0x8000) != 0) {
-                    triggered_key = kd.name;
-                    break;
-                }
-            }
-            if (triggered_key.empty()) {
-                for (int k = 'A'; k <= 'Z'; ++k) {
-                    if ((GetAsyncKeyState(k) & 0x8000) != 0) {
-                        triggered_key = std::string(1, (char)k);
-                        break;
-                    }
-                }
-            }
-            if (triggered_key.empty()) {
-                for (int k = '0'; k <= '9'; ++k) {
-                    if ((GetAsyncKeyState(k) & 0x8000) != 0) {
-                        triggered_key = std::string(1, (char)k);
-                        break;
-                    }
-                }
-            }
-
-            if (!triggered_key.empty()) {
-                std::string final_hotkey;
-                if (is_ctrl) final_hotkey += "Ctrl + ";
-                if (is_alt) final_hotkey += "Alt + ";
-                if (is_shift) final_hotkey += "Shift + ";
-                if (is_win) final_hotkey += "Win + ";
-                final_hotkey += triggered_key;
-
-                config_.hotkey_mode = final_hotkey;
+            } else if (poll_res == 1 && !captured_hotkey.empty()) {
+                config_.hotkey_mode = captured_hotkey;
                 recording_hotkey_ = false;
                 SaveConfig();
             }
+
+            std::string live_held;
+            const ImGuiIO& io = ImGui::GetIO();
+            if (io.KeyCtrl) live_held += "Ctrl + ";
+            if (io.KeyAlt) live_held += "Alt + ";
+            if (io.KeyShift) live_held += "Shift + ";
+            if (io.KeySuper) live_held += "Win + ";
 
             std::string record_btn_label = std::string("[ ") + NF_BOLT +
                 T(" Đang nghe: ", " Listening: ") +
@@ -1373,6 +1581,7 @@ void UiManager::PageOverview() {
         ImGui::TableSetupColumn("Col1", ImGuiTableColumnFlags_WidthStretch, 0.5f);
         ImGui::TableSetupColumn("Col2", ImGuiTableColumnFlags_WidthStretch, 0.5f);
 
+#ifdef _WIN32
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex(0);
         if (CheckboxHelp(T("Khởi động cùng Windows", "Start with Windows"), &config_.start_with_windows,
@@ -1412,12 +1621,26 @@ void UiManager::PageOverview() {
             SaveConfig();
         }
         ImGui::TableSetColumnIndex(1);
+#else
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        if (CheckboxHelp(T("Tạm dừng AutoSwitch sau chuyển thủ công", "Pause AutoSwitch after Manual Toggle"), &config_.pause_auto_after_manual,
+                         T("Không tự chuyển lại [V] trong 5 giây sau khi bạn chủ động chuyển [E].",
+                           "Pause auto-switching for 5 seconds after you manually switch to [E]."))) {
+            SaveConfig();
+        }
+        ImGui::TableSetColumnIndex(1);
+#endif
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(T("Giao diện:", "Theme:"));
         ImGui::SameLine(0.0f, Px(8.0f));
         ImGui::SetNextItemWidth(Px(150.0f));
         const char* themes[] = {
+#ifdef _WIN32
             T("Theo Windows", "System"),
+#else
+            T("Theo hệ thống", "System"),
+#endif
             T("Tối dịu mắt", "Dark"),
             T("Sáng rõ nét", "Light")
         };
@@ -1432,12 +1655,16 @@ void UiManager::PageOverview() {
         ImGui::SetNextItemWidth(Px(105.0f));
         const char* langs[] = { "Tiếng Việt", "English" };
         if (ImGui::Combo("##UiLangCombo", &config_.ui_language, langs, IM_ARRAYSIZE(langs))) {
+#ifndef _WIN32
+            SyncWindowTitle(hwnd_, config_.ui_language);
+#endif
             SaveConfig();
         }
 
         ImGui::EndTable();
     }
 
+#ifdef _WIN32
     SectionHeader(T("Phím tắt khác", "Other Shortcuts"));
     if (ImGui::BeginTable("OverviewOtherHotkeys", 2, ImGuiTableFlags_None)) {
         ImGui::TableSetupColumn("LabelCol", ImGuiTableColumnFlags_WidthFixed, Px(160.0f));
@@ -1465,7 +1692,7 @@ void UiManager::PageOverview() {
                 recording_hotkey_target_ = 0;
             } else if (result == 1) {
                 config_.hotkey_settings = captured;
-                strncpy_s(hotkey_settings_buf_, captured.c_str(), sizeof(hotkey_settings_buf_) - 1);
+                CopyStrToBuf(hotkey_settings_buf_, sizeof(hotkey_settings_buf_), captured);
                 recording_hotkey_target_ = 0;
                 SaveConfig();
             } else {
@@ -1477,6 +1704,7 @@ void UiManager::PageOverview() {
         }
         ImGui::EndTable();
     }
+#endif
 }
 
 void UiManager::PageTyping() {
@@ -1533,6 +1761,7 @@ void UiManager::PageTyping() {
                 SaveConfig();
             }
 
+#ifdef _WIN32
             ImGui::Spacing();
             ImGui::Separator();
             ImGui::Spacing();
@@ -1550,13 +1779,18 @@ void UiManager::PageTyping() {
                                "Temporarily disable Vietnamese when active Windows keyboard layout is not US."))) {
                 SaveConfig();
             }
+#endif
         }
         ImGui::EndChild();
 
         // ----------------- CỘT PHẢI: Phương thức & Từ điển -----------------
         ImGui::TableSetColumnIndex(1);
         if (ImGui::BeginChild("TypingRightPanel", ImVec2(0.0f, panel_h), true)) {
+#ifdef _WIN32
             ImGui::TextUnformatted(T("Phương thức & Từ điển", "Injection & Dictionary"));
+#else
+            ImGui::TextUnformatted(T("Thời gian & Từ điển", "Timing & Dictionary"));
+#endif
             ImGui::Separator();
             ImGui::Spacing();
 
@@ -1564,6 +1798,7 @@ void UiManager::PageTyping() {
                 ImGui::TableSetupColumn("LabelCol", ImGuiTableColumnFlags_WidthFixed, Px(165.0f));
                 ImGui::TableSetupColumn("InputCol", ImGuiTableColumnFlags_WidthStretch);
 
+#ifdef _WIN32
                 // Row 1: Cách gửi phím
                 ImGui::TableNextRow(ImGuiTableRowFlags_None, Px(28.0f));
                 ImGui::TableSetColumnIndex(0);
@@ -1595,6 +1830,7 @@ void UiManager::PageTyping() {
                 if (tsf_active && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                     ImGui::SetTooltip("%s", T("TSF đang quản lý cách gửi ký tự.", "TSF manages text injection."));
                 }
+#endif
 
                 // Row 2: Thời gian chốt từ
                 ImGui::TableNextRow(ImGuiTableRowFlags_None, Px(28.0f));
@@ -1643,6 +1879,7 @@ void UiManager::PageTyping() {
                 ImGui::EndTable();
             }
 
+#ifdef _WIN32
             ImGui::Spacing();
             ImGui::Separator();
             ImGui::Spacing();
@@ -1690,6 +1927,14 @@ void UiManager::PageTyping() {
             } else {
                 ImGui::TextDisabled("%s", T("Thiếu vietflow_tsf.dll", "Missing vietflow_tsf.dll"));
             }
+#else
+            (void)tsf_active;
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+            ImGui::TextDisabled("%s", T("Bộ gõ Linux: Fcitx5 (Wayland / X11) - tự động áp dụng khi lưu.",
+                                        "Linux Backend: Fcitx5 (Wayland / X11) - applies immediately on save."));
+#endif
         }
         ImGui::EndChild();
 
@@ -1927,6 +2172,7 @@ void UiManager::PageTyping() {
     }
 }
 
+#ifdef _WIN32
 static ImVec4 HexToImVec4(const std::string& hex, const ImVec4& def_col) {
     if (hex.size() < 7 || hex[0] != '#') return def_col;
     unsigned int r = 255, g = 255, b = 255;
@@ -1986,6 +2232,7 @@ static void DrawTrayIconPreview(const char* letter, bool fill, const ImVec4& fil
     draw_list->AddText(font, font_size, text_pos, col_fill, letter);
     ImGui::Dummy(ImVec2(size, size));
 }
+#endif
 
 void UiManager::PageMacros() {
     const bool tsf_active = TsfActive();
@@ -2186,10 +2433,15 @@ void UiManager::PageApps() {
             ImGui::Separator();
             ImGui::Spacing();
 
-            // Hàng 1: Nhập tên .exe + Thêm
+            // Hàng 1: Nhập tên app + Thêm
             float add_btn_w = Px(74.0f);
             ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - add_btn_w - Px(6.0f));
-            bool excl_enter = ImGui::InputTextWithHint("##NewExclApp", T("Nhập tên .exe (vd: cs2.exe)...", "Enter .exe name (e.g. cs2.exe)..."), new_excluded_app_, sizeof(new_excluded_app_), ImGuiInputTextFlags_EnterReturnsTrue);
+#ifdef _WIN32
+            const char* excl_hint = T("Nhập tên .exe (vd: cs2.exe)...", "Enter .exe name (e.g. cs2.exe)...");
+#else
+            const char* excl_hint = T("Nhập tên tiến trình (vd: code, kitty)...", "Enter process name (e.g. code, kitty)...");
+#endif
+            bool excl_enter = ImGui::InputTextWithHint("##NewExclApp", excl_hint, new_excluded_app_, sizeof(new_excluded_app_), ImGuiInputTextFlags_EnterReturnsTrue);
             ImGui::SameLine(0.0f, Px(6.0f));
             if (ImGui::Button(T(NF_PLUS " Thêm", NF_PLUS " Add"), ImVec2(add_btn_w, Px(30.0f))) || excl_enter) {
                 if (strlen(new_excluded_app_) > 0) {
@@ -2201,6 +2453,7 @@ void UiManager::PageApps() {
             // Hàng 2: Chọn file / Chọn app đang chạy
             float half_w = (ImGui::GetContentRegionAvail().x - Px(6.0f)) * 0.5f;
             if (ImGui::Button(T(NF_FOLDER " Chọn file...", NF_FOLDER " Browse..."), ImVec2(half_w, Px(30.0f)))) {
+#ifdef _WIN32
                 OPENFILENAMEW ofn = { sizeof(ofn) };
                 wchar_t szFile[MAX_PATH] = { 0 };
                 ofn.hwndOwner = (HWND)hwnd_;
@@ -2216,6 +2469,16 @@ void UiManager::PageApps() {
                     std::filesystem::path fp(szFile);
                     AddExcludedApp(fp.filename().string());
                 }
+#else
+                std::string picked = RunZenityFileDialog({
+                    "zenity", "--file-selection",
+                    "--title", config_.ui_language == 1 ? "Select Application Binary" : "Chọn file thực thi"
+                });
+                if (!picked.empty()) {
+                    std::filesystem::path fp(picked);
+                    AddExcludedApp(fp.filename().string());
+                }
+#endif
             }
             ImGui::SameLine(0.0f, Px(6.0f));
             if (ImGui::Button(T(NF_GAMEPAD " App đang chạy...", NF_GAMEPAD " Running Apps..."), ImVec2(half_w, Px(30.0f)))) {
@@ -2228,7 +2491,11 @@ void UiManager::PageApps() {
 
             // Bảng danh sách app loại trừ
             if (ImGui::BeginTable("ExcludedAppsTable", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY, ImVec2(0.0f, -1.0f))) {
+#ifdef _WIN32
                 ImGui::TableSetupColumn(T("Ứng dụng (.exe)", "Application (.exe)"), ImGuiTableColumnFlags_WidthStretch);
+#else
+                ImGui::TableSetupColumn(T("Ứng dụng", "Application"), ImGuiTableColumnFlags_WidthStretch);
+#endif
                 ImGui::TableSetupColumn(T("Xóa", "Del"), ImGuiTableColumnFlags_WidthFixed, Px(64.0f));
                 ImGui::TableHeadersRow();
 
@@ -2297,6 +2564,7 @@ void UiManager::PageApps() {
 
             struct QuickExcl { const char* label; const char* exe; const char* alt_exe; };
             static const QuickExcl s_quick_excls[] = {
+#ifdef _WIN32
                 { "Roblox", "robloxplayerbeta.exe", "roblox.exe" },
                 { "CS2", "cs2.exe", nullptr },
                 { "Valorant", "valorant.exe", nullptr },
@@ -2306,6 +2574,17 @@ void UiManager::PageApps() {
                 { "Terminal", "windowsterminal.exe", nullptr },
                 { "CMD", "cmd.exe", nullptr },
                 { "PowerShell", "powershell.exe", nullptr },
+#else
+                { "VS Code", "code", nullptr },
+                { "Kitty", "kitty", nullptr },
+                { "Alacritty", "alacritty", nullptr },
+                { "Ghostty", "ghostty", nullptr },
+                { "Konsole", "konsole", nullptr },
+                { "GNOME Term", "gnome-terminal", "ptyxis" },
+                { "WezTerm", "wezterm-gui", "wezterm" },
+                { "CS2", "cs2", nullptr },
+                { "Dota 2", "dota2", nullptr },
+#endif
             };
 
             if (ImGui::BeginTable("QuickExclGrid", 3, ImGuiTableFlags_SizingStretchSame)) {
@@ -2418,10 +2697,17 @@ void UiManager::PageApps() {
                       T("Thiết lập kiểu gõ, bảng mã, cách gửi phím riêng cho từng app. Chọn 'Theo mặc định' để dùng cài đặt chung.",
                         "Override input method, charset, or injection mode per app. Choose 'Default' to inherit global settings."));
     ImGui::AlignTextToFramePadding();
+#ifdef _WIN32
     ImGui::TextUnformatted(T("Tên .exe:", "Exe name:"));
     ImGui::SameLine(0.0f, Px(6.0f));
     ImGui::SetNextItemWidth(Px(200.0f));
     bool profile_enter = ImGui::InputTextWithHint("##NewProfileApp", T("vd: code.exe, chrome.exe...", "e.g. code.exe, chrome.exe..."), new_profile_app_, sizeof(new_profile_app_), ImGuiInputTextFlags_EnterReturnsTrue);
+#else
+    ImGui::TextUnformatted(T("Tên app:", "App name:"));
+    ImGui::SameLine(0.0f, Px(6.0f));
+    ImGui::SetNextItemWidth(Px(200.0f));
+    bool profile_enter = ImGui::InputTextWithHint("##NewProfileApp", T("vd: code, firefox, chrome...", "e.g. code, firefox, chrome..."), new_profile_app_, sizeof(new_profile_app_), ImGuiInputTextFlags_EnterReturnsTrue);
+#endif
     ImGui::SameLine(0.0f, Px(6.0f));
     if (ImGui::Button(T(NF_PLUS " Thêm cấu hình", NF_PLUS " Add Profile"), ImVec2(Px(130.0f), Px(30.0f))) || profile_enter) {
         std::string app = TrimString(new_profile_app_);
@@ -2452,11 +2738,21 @@ void UiManager::PageApps() {
     if (config_.app_profiles.empty()) {
         ImGui::TextDisabled("%s", T("Chưa có cấu hình riêng cho ứng dụng nào.", "No per-app profiles configured."));
     } else {
-        if (ImGui::BeginTable("AppProfiles", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
+#ifdef _WIN32
+        const int profile_cols = 6;
+#else
+        (void)tsf_active;
+        (void)profile_injections;
+        (void)profile_injection_values;
+        const int profile_cols = 5;
+#endif
+        if (ImGui::BeginTable("AppProfiles", profile_cols, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp)) {
             ImGui::TableSetupColumn(T("Ứng dụng", "App"), ImGuiTableColumnFlags_WidthStretch);
             ImGui::TableSetupColumn(T("Kiểu gõ", "Method"), ImGuiTableColumnFlags_WidthFixed, Px(120.0f));
             ImGui::TableSetupColumn(T("Bảng mã", "Charset"), ImGuiTableColumnFlags_WidthFixed, Px(115.0f));
+#ifdef _WIN32
             ImGui::TableSetupColumn(T("Cách gửi", "Injection"), ImGuiTableColumnFlags_WidthFixed, Px(115.0f));
+#endif
             ImGui::TableSetupColumn(T("Gõ tắt", "Macros"), ImGuiTableColumnFlags_WidthFixed, Px(105.0f));
             ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, Px(36.0f));
             ImGui::TableHeadersRow();
@@ -2488,6 +2784,7 @@ void UiManager::PageApps() {
                 ImGui::SetItemTooltip("%s", T("Bảng mã riêng cho app này. 'Theo mặc định' dùng cài đặt chung.",
                                               "Charset override for this app. 'Default' uses global setting."));
 
+#ifdef _WIN32
                 int injection = 0;
                 for (int i = 0; i < IM_ARRAYSIZE(profile_injection_values); ++i) {
                     if (profile_injection_values[i] == profile.injection_mode) {
@@ -2506,8 +2803,15 @@ void UiManager::PageApps() {
                                               "Injection override for this app. 'Default' uses global setting."));
                 ImGui::EndDisabled();
 
+                const int macro_col = 4;
+                const int del_col = 5;
+#else
+                const int macro_col = 3;
+                const int del_col = 4;
+#endif
+
                 int macro = std::clamp(profile.allow_macro, -1, 1) + 1;
-                ImGui::TableSetColumnIndex(4);
+                ImGui::TableSetColumnIndex(macro_col);
                 ImGui::SetNextItemWidth(-FLT_MIN);
                 if (ImGui::Combo("##PMacro", &macro, profile_macros, IM_ARRAYSIZE(profile_macros))) {
                     profile.allow_macro = macro - 1;
@@ -2515,7 +2819,7 @@ void UiManager::PageApps() {
                 }
                 ImGui::SetItemTooltip("%s", T("Cho phép gõ tắt trong app này.", "Allow macro expansion in this app."));
 
-                ImGui::TableSetColumnIndex(5);
+                ImGui::TableSetColumnIndex(del_col);
                 if (ImGui::SmallButton(NF_TRASH)) remove_profile = name;
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip(T("Xóa cấu hình riêng của %s", "Remove profile for %s"), name.c_str());
                 ImGui::PopID();
@@ -2530,6 +2834,7 @@ void UiManager::PageApps() {
 }
 
 void UiManager::PageTrayIcon() {
+#ifdef _WIN32
     const bool tsf_active = TsfActive();
 
     // Biểu tượng khay
@@ -2712,6 +3017,7 @@ void UiManager::PageTrayIcon() {
         SaveConfig();
     }
     ImGui::EndDisabled();
+#endif
 }
 
 void UiManager::PageAbout() {
@@ -2724,19 +3030,27 @@ void UiManager::PageAbout() {
     ImGui::TextUnformatted(T("Trang chủ dự án:", "Project Homepage:"));
     ImGui::SameLine();
     if (ImGui::SmallButton("github.com/KienPC1234/VietFlow")) {
+#ifdef _WIN32
         ShellExecuteA(NULL, "open", REPO_URL, NULL, NULL, SW_SHOWNORMAL);
+#else
+        LinuxOpenPathOrUrl(REPO_URL);
+#endif
     }
 
     ImGui::Spacing();
     const char* chk_label = T(NF_CONVERT " Kiểm tra bản cập nhật", NF_CONVERT " Check for Updates");
     float chk_w = ImGui::CalcTextSize(chk_label).x + ImGui::GetStyle().FramePadding.x * 2.0f + Px(20.0f);
     if (ImGui::Button(chk_label, ImVec2(chk_w, Px(30.0f)))) {
+#ifdef _WIN32
         HWND hwndDaemon = FindWindowW(WINDOW_CLASS_DAEMON, WINDOW_TITLE_DAEMON);
         if (hwndDaemon) {
             PostMessageW(hwndDaemon, WM_COMMAND, IDM_VF_CHECK_UPDATE, 0);
         } else {
             ShellExecuteA(NULL, "open", RELEASES_URL, NULL, NULL, SW_SHOWNORMAL);
         }
+#else
+        LinuxOpenPathOrUrl(RELEASES_URL);
+#endif
     }
 
     ImGui::SameLine(0.0f, Px(12.0f));
@@ -2745,8 +3059,12 @@ void UiManager::PageAbout() {
     if (ImGui::Button(dir_label, ImVec2(dir_w, Px(30.0f)))) {
         std::string p = Config::GetDefaultConfigPath();
         std::filesystem::path fp(p);
+#ifdef _WIN32
         std::wstring parent_dir = fp.parent_path().wstring();
         ShellExecuteW(NULL, L"open", parent_dir.c_str(), NULL, NULL, SW_SHOWNORMAL);
+#else
+        LinuxOpenPathOrUrl(fp.parent_path().string());
+#endif
     }
 
     ImGui::Spacing();
@@ -2801,7 +3119,11 @@ void UiManager::PageAbout() {
     const char* qr_label = T(NF_CONVERT " Mở mã QR chuyển khoản (VietQR)", NF_CONVERT " Open VietQR Transfer Code");
     float qr_w = ImGui::CalcTextSize(qr_label).x + ImGui::GetStyle().FramePadding.x * 2.0f + Px(20.0f);
     if (ImGui::Button(qr_label, ImVec2(qr_w, Px(30.0f)))) {
+#ifdef _WIN32
         ShellExecuteA(NULL, "open", DONATION_VIETQR_URL, NULL, NULL, SW_SHOWNORMAL);
+#else
+        LinuxOpenPathOrUrl(DONATION_VIETQR_URL);
+#endif
     }
 }
 

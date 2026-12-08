@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <map>
@@ -60,9 +61,15 @@ struct Config {
     // Keep these defaults in sync with platforms/windows/src/config.rs.
     // They also make the UI safe to launch (and reset) before the daemon has
     // created the first config file.
+#ifdef _WIN32
     std::vector<std::string> excluded_apps = {
         "valorant.exe", "cs2.exe", "league of legends.exe", "overwatch.exe", "dota2.exe"
     };
+#else
+    std::vector<std::string> excluded_apps = {
+        "cs2", "dota2"
+    };
+#endif
     bool smart_prefix_matching = false;
     bool lock_hotkeys_in_excluded_apps = true;
     bool remember_per_app_mode = false;
