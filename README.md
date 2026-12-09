@@ -46,7 +46,7 @@ ffi/                   Public C ABI header
 platforms/windows/     Win32 hook daemon, tray host, config watcher, updater
 platforms/windows_tsf/ Text Services Framework (TSF) TIP COM server (vietflow_tsf.dll)
 platforms/linux_fcitx5/ Linux Fcitx5 input method addon (vietflow.so)
-ui_imgui/              Dear ImGui settings UI (DirectX 11 on Windows, OpenGL/GLFW on Linux)
+ui_imgui/              Dear ImGui settings UI (DirectX 11 on Windows, SDL2 + OpenGL 3 on Linux)
 installer/wix/         Native WiX Toolset v5 MSI project
 installer/winget/      WinGet package manifests
 assets/                Application and tray icons

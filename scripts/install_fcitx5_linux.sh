@@ -109,9 +109,11 @@ run_as_build_user() {
 
 if [[ "${DO_UNINSTALL}" -eq 1 ]]; then
     ensure_root_access
-    ADDON_LIBDIR="$(pkg-config --variable=addondir Fcitx5Core 2>/dev/null || echo "${INSTALL_PREFIX}/lib/x86_64-linux-gnu/fcitx5")"
-    PKG_DATADIR="$(pkg-config --variable=pkgdatadir Fcitx5Core 2>/dev/null || echo "${INSTALL_PREFIX}/share/fcitx5")"
-    log_info "Removing VietFlow Fcitx5 addon from ${ADDON_LIBDIR} and ${PKG_DATADIR}..."
+    FCITX_LIBDIR="$(pkg-config --variable=libdir Fcitx5Core 2>/dev/null || true)"
+    ADDON_LIBDIR="${FCITX_LIBDIR:+${FCITX_LIBDIR}/fcitx5}"
+    ADDON_LIBDIR="${ADDON_LIBDIR:-${INSTALL_PREFIX}/lib/x86_64-linux-gnu/fcitx5}"
+    PKG_DATADIR="${INSTALL_PREFIX}/share/fcitx5"
+    log_info "Removing VietFlow Fcitx5 addon and vietflow-settings from ${ADDON_LIBDIR} and ${INSTALL_PREFIX}..."
     run_as_root rm -f \
         "${ADDON_LIBDIR}/vietflow.so" \
         "${PKG_DATADIR}/addon/vietflow.conf" \
@@ -130,7 +132,7 @@ ensure_root_access
 
 install_system_deps() {
     if command -v apt-get >/dev/null 2>&1; then
-        log_info "[1/5] Installing dependencies via apt-get..."
+        log_info "[1/6] Installing dependencies via apt-get..."
         run_as_root env DEBIAN_FRONTEND=noninteractive apt-get update
 
         local required_pkgs=(
@@ -156,7 +158,7 @@ install_system_deps() {
     fi
 
     if command -v dnf >/dev/null 2>&1; then
-        log_info "[1/5] Installing dependencies via dnf..."
+        log_info "[1/6] Installing dependencies via dnf..."
         run_as_root dnf install -y \
             gcc-c++ make cmake pkgconf-pkg-config curl ca-certificates \
             extra-cmake-modules gettext \
@@ -167,7 +169,7 @@ install_system_deps() {
     fi
 
     if command -v pacman >/dev/null 2>&1; then
-        log_info "[1/5] Installing dependencies via pacman..."
+        log_info "[1/6] Installing dependencies via pacman..."
         run_as_root pacman -Sy --needed --noconfirm \
             base-devel cmake pkgconf curl ca-certificates \
             extra-cmake-modules gettext \
@@ -177,7 +179,7 @@ install_system_deps() {
     fi
 
     if command -v zypper >/dev/null 2>&1; then
-        log_info "[1/5] Installing dependencies via zypper..."
+        log_info "[1/6] Installing dependencies via zypper..."
         run_as_root zypper --non-interactive install \
             gcc-c++ make cmake pkg-config curl ca-certificates \
             extra-cmake-modules gettext-tools \
@@ -214,7 +216,7 @@ check_rust_version() {
     return 1
 }
 
-log_info "[2/5] Checking Rust toolchain (1.${MIN_RUST_MINOR}+)..."
+log_info "[2/6] Checking Rust toolchain (1.${MIN_RUST_MINOR}+)..."
 if ! check_rust_version; then
     if [[ "${AUTO_RUSTUP}" -ne 1 ]]; then
         log_err "Rust 1.${MIN_RUST_MINOR}+ is required. Install via https://rustup.rs or re-run without --no-rustup."
@@ -233,7 +235,17 @@ if ! check_rust_version; then
     fi
 fi
 
-log_info "[3/5] Building vietflow-core (release)..."
+if [[ ! -f "${UI_DIR}/third_party/imgui/imgui.cpp" || ! -f "${UI_DIR}/third_party/nlohmann_json/single_include/nlohmann/json.hpp" ]]; then
+    if [[ -d "${ROOT_DIR}/.git" ]] && command -v git >/dev/null 2>&1; then
+        log_info "Initializing missing git submodules (imgui, nlohmann_json)..."
+        run_as_build_user git -C "${ROOT_DIR}" submodule update --init --recursive
+    else
+        log_err "Missing third_party submodules under ui_imgui/third_party/. Clone with: git clone --recurse-submodules https://github.com/KienPC1234/VietFlow.git"
+        exit 1
+    fi
+fi
+
+log_info "[3/6] Building vietflow-core (release)..."
 run_as_build_user cargo build --release -p vietflow-core --manifest-path "${ROOT_DIR}/Cargo.toml"
 
 log_info "[4/6] Configuring and building Fcitx5 addon..."
@@ -271,7 +283,9 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     run_as_root gtk-update-icon-cache -f -t "${INSTALL_PREFIX}/share/icons/hicolor" >/dev/null 2>&1 || true
 fi
 
-ADDON_LIBDIR="$(pkg-config --variable=addondir Fcitx5Core 2>/dev/null || echo "${INSTALL_PREFIX}/lib/x86_64-linux-gnu/fcitx5")"
+FCITX_LIBDIR="$(pkg-config --variable=libdir Fcitx5Core 2>/dev/null || true)"
+ADDON_LIBDIR="${FCITX_LIBDIR:+${FCITX_LIBDIR}/fcitx5}"
+ADDON_LIBDIR="${ADDON_LIBDIR:-${INSTALL_PREFIX}/lib/x86_64-linux-gnu/fcitx5}"
 if [[ -f "${ADDON_LIBDIR}/vietflow.so" ]] && command -v ldd >/dev/null 2>&1; then
     if ldd -r "${ADDON_LIBDIR}/vietflow.so" 2>&1 | grep -q "not found"; then
         log_err "Shared library dependency check failed for ${ADDON_LIBDIR}/vietflow.so"
