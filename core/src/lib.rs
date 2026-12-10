@@ -1388,4 +1388,75 @@ mod tests {
             assert_eq!(screen.into_iter().collect::<String>(), input);
         }
     }
+
+    #[test]
+    fn test_ai_normalization_and_expressive_chat_elongation() {
+        // 1. Invalid "ăi" / "âi" normalizes to "ai" so "Đăi" + f -> "Đài", "Lâi" + f -> "Lài"
+        for (method, input, expected) in [
+            (InputMethod::Telex, "Ddawif ", "Đài "),
+            (InputMethod::Telex, "Laaif ", "Lài "),
+            (InputMethod::Vni, "D9a8i2 ", "Đài "),
+            (InputMethod::Vni, "La6i2 ", "Lài "),
+        ] {
+            let mut engine = VietFlowEngine::new(
+                EngineOptions {
+                    method,
+                    ..Default::default()
+                },
+                CharsetId::Unicode,
+            );
+            assert_eq!(
+                process_string(&mut engine, input),
+                expected,
+                "Failed ai normalization for {method:?}: {input}"
+            );
+        }
+
+        // Also ensure modifying 'a' in an existing "ai" diphthong never produces "ăì"/"âì"
+        for (method, input) in [
+            (InputMethod::Telex, "ddaiwf"),
+            (InputMethod::Telex, "ddaifw"),
+            (InputMethod::Vni, "d9ai82"),
+            (InputMethod::Vni, "d9ai28"),
+            (InputMethod::Vni, "lai62"),
+            (InputMethod::Vni, "lai26"),
+        ] {
+            let mut engine = VietFlowEngine::new(
+                EngineOptions {
+                    method,
+                    ..Default::default()
+                },
+                CharsetId::Unicode,
+            );
+            let out = process_string(&mut engine, input);
+            assert!(
+                !out.contains("ăì") && !out.contains("âì"),
+                "Invalid tone on ăi/âi for {method:?} {input:?}: {out:?}"
+            );
+        }
+
+        // 2. Expressive chat vowel elongation preserves tone position and is not reverted on Space
+        for (method, input, expected) in [
+            (InputMethod::Telex, "Hufuuuuuu ", "Hùuuuuuu "),
+            (InputMethod::Telex, "Chafooooo ", "Chàooooo "),
+            (InputMethod::Telex, "kiafaaaaa ", "kìaaaaaa "),
+            (InputMethod::Telex, "Owsiiiiii ", "Ớiiiiii "),
+            (InputMethod::Vni, "Hu2uuuuuu ", "Hùuuuuuu "),
+            (InputMethod::Vni, "Chao2ooooo ", "Chàoooooo "),
+            (InputMethod::Vni, "kia2aaaaa ", "kìaaaaaa "),
+        ] {
+            let mut engine = VietFlowEngine::new(
+                EngineOptions {
+                    method,
+                    ..Default::default()
+                },
+                CharsetId::Unicode,
+            );
+            assert_eq!(
+                process_string(&mut engine, input),
+                expected,
+                "Failed expressive chat elongation for {method:?}: {input}"
+            );
+        }
+    }
 }

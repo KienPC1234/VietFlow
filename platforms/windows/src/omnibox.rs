@@ -69,8 +69,14 @@ pub fn is_browser_process(proc_name: Option<&str>) -> bool {
             | "arc.exe"
             | "thorium.exe"
             | "chromium.exe"
+            | "comet.exe"
+            | "coccoc.exe"
+            | "dia.exe"
+            | "helium.exe"
             | "floorp.exe"
             | "waterfox.exe"
+            | "librewolf.exe"
+            | "yandex.exe"
     )
 }
 

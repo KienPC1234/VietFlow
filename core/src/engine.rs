@@ -392,7 +392,8 @@ impl VietFlowEngine {
                     && ((is_slang && display_word.as_str() != raw_word.as_str())
                         || (!self.temp_disabled
                             && self.has_any_vietnamese_mark()
-                            && !self.is_valid_vietnamese_word()))));
+                            && !self.is_valid_vietnamese_word()
+                            && !self.is_elongated_vietnamese_word()))));
 
         if should_restore {
             self.word_history.clear();
@@ -927,6 +928,32 @@ impl VietFlowEngine {
             }
         }
 
+        let mut normalized_ai_from = None;
+        if is_vowel && lower == 'i' && self.buffer.len() >= 2 && self.word_form != WordForm::NonVn {
+            let prev_idx = self.buffer.len() - 2;
+            if matches!(
+                self.buffer[prev_idx].lexi,
+                VnLexiName::ah | VnLexiName::Ah | VnLexiName::ar | VnLexiName::Ar
+            ) {
+                // In Vietnamese, "ăi" and "âi" do not exist (only "ai", e.g. "đài", "lài").
+                // Normalize accidental "ă"/"â" back to "a" when followed by "i".
+                let prev = &mut self.buffer[prev_idx];
+                prev.lexi = if prev.is_upper {
+                    VnLexiName::A
+                } else {
+                    VnLexiName::a
+                };
+                prev.modified = false;
+                normalized_ai_from = Some(prev_idx);
+            }
+        }
+
+        let is_elongated_repeat = is_vowel
+            && self.buffer.len() >= 2
+            && !self.has_ending_consonant
+            && self.current_tone != VnLexiTone::None
+            && to_lower_ascii(self.buffer[self.buffer.len() - 2].raw_char) == lower;
+
         let vowel_after_coda = self.update_form_after_append(is_vowel);
 
         let mut upgrade_from = None;
@@ -994,12 +1021,20 @@ impl VietFlowEngine {
             return self.rebuild_current_word();
         }
 
+        if let Some(norm_idx) = normalized_ai_from {
+            if self.current_tone != VnLexiTone::None && self.word_form != WordForm::NonVn {
+                self.refresh_tone_position();
+            }
+            return self.rebuild_from_index(norm_idx);
+        }
+
         if let Some(up_idx) = upgrade_from {
             self.refresh_tone_position();
             return self.rebuild_from_index(up_idx);
         }
 
-        if self.current_tone != VnLexiTone::None
+        if !is_elongated_repeat
+            && self.current_tone != VnLexiTone::None
             && self.word_form != WordForm::NonVn
             && self.refresh_tone_position()
         {
@@ -1283,6 +1318,26 @@ impl VietFlowEngine {
                         _ => last_slot.lexi,
                     };
 
+                    // Do not turn the trailing vowel of a diphthong/triphthong into a circumflex
+                    // if the resulting vowel sequence is invalid in Vietnamese (e.g. "Chào" + 'o'
+                    // -> "aô" is invalid, so keep it as expressive elongation "Chàoo"; "kìa" + 'a'
+                    // -> "iâ" is invalid, so keep "kìaa").
+                    if self.vowel_count >= 2 && last_idx >= self.vowel_start {
+                        let v_count = self.vowel_count.min(3);
+                        let mut candidate_vowels = [VnLexiName::None; 3];
+                        for (k, target_vowel) in candidate_vowels.iter_mut().enumerate().take(v_count) {
+                            *target_vowel = if self.vowel_start + k == last_idx {
+                                circumflex
+                            } else {
+                                self.buffer[self.vowel_start + k].lexi
+                            };
+                        }
+                        if !is_valid_vowel_seq(&candidate_vowels[..v_count]) {
+                            return None;
+                        }
+                    }
+
+                    let last_slot = &mut self.buffer[last_idx];
                     last_slot.lexi = circumflex;
                     last_slot.modified = true;
                     self.refresh_tone_position();
@@ -1409,9 +1464,15 @@ impl VietFlowEngine {
                         if !self.options.free_marking && i != last_idx {
                             return None;
                         }
-                        let slot = &mut self.buffer[i];
-                        let c = to_lower_ascii(slot.raw_char);
+                        let c = to_lower_ascii(self.buffer[i].raw_char);
                         if matches!(c, 'a' | 'e' | 'o') {
+                            let followed_by_i = c == 'a'
+                                && i + 1 < self.buffer.len()
+                                && to_lower_ascii(self.buffer[i + 1].raw_char) == 'i';
+                            if followed_by_i {
+                                continue;
+                            }
+                            let slot = &mut self.buffer[i];
                             if slot.modified && matches!(slot.lexi, VnLexiName::ar | VnLexiName::Ar | VnLexiName::er | VnLexiName::Er | VnLexiName::or | VnLexiName::Or) {
                                 let plain = iso_to_vn_lexi(c);
                                 slot.lexi = if slot.is_upper { plain.to_upper() } else { plain };
@@ -1438,8 +1499,13 @@ impl VietFlowEngine {
                         if !self.options.free_marking && i != last_idx {
                             return None;
                         }
-                        let slot = &mut self.buffer[i];
-                        if to_lower_ascii(slot.raw_char) == 'a' {
+                        if to_lower_ascii(self.buffer[i].raw_char) == 'a' {
+                            if i + 1 < self.buffer.len()
+                                && to_lower_ascii(self.buffer[i + 1].raw_char) == 'i'
+                            {
+                                continue;
+                            }
+                            let slot = &mut self.buffer[i];
                             if slot.modified && matches!(slot.lexi, VnLexiName::ah | VnLexiName::Ah) {
                                 slot.lexi = if slot.is_upper { VnLexiName::A } else { VnLexiName::a };
                                 slot.modified = false;
@@ -1671,6 +1737,11 @@ impl VietFlowEngine {
             let c = to_lower_ascii(self.buffer[i].raw_char);
 
             if c == 'a' {
+                if i + 1 < self.buffer.len()
+                    && to_lower_ascii(self.buffer[i + 1].raw_char) == 'i'
+                {
+                    continue;
+                }
                 if matches!(
                     self.options.method,
                     InputMethod::Telex
@@ -1870,7 +1941,8 @@ impl VietFlowEngine {
                     && ((is_slang && display_word.as_str() != raw_word.as_str())
                         || (!self.temp_disabled
                             && self.has_any_vietnamese_mark()
-                            && !self.is_valid_vietnamese_word()))));
+                            && !self.is_valid_vietnamese_word()
+                            && !self.is_elongated_vietnamese_word()))));
 
         if should_restore {
             // Restore raw keystrokes
@@ -2353,6 +2425,76 @@ impl VietFlowEngine {
             return self.matches_english_keyword(&raw_str);
         }
         false
+    }
+
+    /// Returns true when the current buffer is a valid Vietnamese syllable whose final
+    /// vowel was intentionally repeated for expressive chat elongation (e.g. "Hùuuuuuu",
+    /// "Chàoooooo", "kìaaaaaa"), so auto-restore should preserve it instead of reverting to raw keys.
+    fn is_elongated_vietnamese_word(&self) -> bool {
+        if self.buffer.len() < 2 || !self.has_any_vietnamese_mark() {
+            return false;
+        }
+        let last = &self.buffer[self.buffer.len() - 1];
+        if !is_vowel_lexi(last.lexi) || last.tone != VnLexiTone::None || last.modified {
+            return false;
+        }
+        let repeat_char = to_lower_ascii(last.raw_char);
+
+        // Count unmodified, untoned trailing copies of `repeat_char`.
+        let mut base_end = self.buffer.len();
+        while base_end > 1 {
+            let prev = &self.buffer[base_end - 1];
+            if to_lower_ascii(prev.raw_char) == repeat_char
+                && prev.tone == VnLexiTone::None
+                && !prev.modified
+            {
+                base_end -= 1;
+            } else {
+                break;
+            }
+        }
+        // Keep the base vowel itself if the trailing run consumed all copies of `repeat_char`
+        // (e.g. "Chàooooo": 'o' in "Chào" has no tone/mod, so base_end stops at 'à' + 1 = "Chào").
+        if base_end < self.buffer.len()
+            && to_lower_ascii(self.buffer[base_end - 1].raw_char) != repeat_char
+        {
+            base_end += 1;
+        }
+        if base_end >= self.buffer.len() {
+            return false;
+        }
+
+        // Validate the base syllable [0..base_end] has valid initial + vowel sequence.
+        let vowel_start = self.vowel_start;
+        if self.vowel_count == 0 || vowel_start >= base_end {
+            return false;
+        }
+        let base_vowel_len = base_end - vowel_start;
+        if base_vowel_len == 0 || base_vowel_len > 3 {
+            return false;
+        }
+        if vowel_start > 0 {
+            if vowel_start > 3 {
+                return false;
+            }
+            let mut initial = ['\0'; 3];
+            for (i, slot) in self.buffer[..vowel_start].iter().enumerate() {
+                initial[i] = to_lower_ascii(slot.raw_char);
+            }
+            if !is_valid_initial(&initial[..vowel_start])
+                || !is_valid_initial_with_vowel(&initial[..vowel_start], self.buffer[vowel_start].lexi)
+            {
+                return false;
+            }
+        }
+        let mut vowels = [VnLexiName::None; 3];
+        for (i, slot) in self.buffer[vowel_start..base_end].iter().enumerate() {
+            if !is_vowel_lexi(slot.lexi) {
+                return false;
+            }
+            vowels[i] = slot.lexi;
+        }
+        is_valid_vowel_seq(&vowels[..base_vowel_len])
     }
 
     pub fn is_valid_vietnamese_word(&self) -> bool {

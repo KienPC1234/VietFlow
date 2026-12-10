@@ -25,6 +25,9 @@ phiên bản theo [Semantic Versioning](https://semver.org/lang/vi/).
 - **Sửa lỗi hoàn tác phím dấu giữa từ bị cắt mất chữ cuối (`hosst` -> `hoss`, `tesst` -> `tess`, `disst` -> `diss`)**: Xóa cờ `pending_doubled_fix` ngay khi gõ tiếp ký tự sau bước hoàn tác dấu (và chỉ cho phép cắt ký tự cuối khi hai ký tự cuối của `raw_chars` thực sự trùng nhau như `mixx` -> `mix`).
 - **Tự động chuyển sang English khi chủ động hoàn tác dấu biến đổi ở cuối từ tiếng Anh (`raww`, `noww`, `howw`, `seee`, `tooo`)**: Bật `pending_doubled_fix` trong các nhánh hoàn tác dấu mũ/móc/trăng/đ (`try_apply_modify`, `apply_hook_all`) để khi nhấn Space nhận diện đúng từ tiếng Anh gốc (`raw`, `now`, `how`, `see`, `too`) và chuyển sang chế độ English với 0 backspace.
 - **Sửa lỗi tự ý đổi từ tiếng Việt sang tiếng Anh trong danh sách mặc định (`ENGLISH_KEYWORDS`)**: Gỡ các từ trùng chuỗi Telex tiếng Việt thông dụng (`host` -> `hót`, `cast` -> `cát`, `last` -> `lát`, `mist` -> `mít`, `rust` -> `rút`, `mix` -> `mĩ`, `axis` -> `ái`) khỏi danh sách ép tiếng Anh mặc định.
+- **Chuẩn hóa vần không tồn tại `ăi` / `âi` sang `ai`**: Khi gõ `i` sau `ă` hoặc `â` (Telex & VNI), tự đưa về `a` để gõ dấu thành `Đài`, `Lài` thay vì bị lệch dấu thành `Đăì`, `Lâì`.
+- **Hỗ trợ kéo dài nguyên âm khi chat cảm xúc (`Hùuuuuuu`, `Chàoooooo`, `kìaaaaaa`)**: Giữ nguyên vị trí thanh điệu trên âm tiết gốc, không biến đổi nguyên âm lặp thành vần sai (`aô`, `iâ`) và không bị khôi phục về chuỗi thô khi nhấn Space.
+- **Sửa lỗi lặp chữ (`dđơn`) trên thanh địa chỉ trình duyệt Comet**: Bổ sung `comet.exe` (cùng `coccoc.exe`, `dia.exe`, `helium.exe`, `librewolf.exe`, `yandex.exe`) vào bộ nhận diện Omnibox autocomplete trong [omnibox.rs](platforms/windows/src/omnibox.rs).
 
 ## [0.1.8] - 2026-12-04
 
