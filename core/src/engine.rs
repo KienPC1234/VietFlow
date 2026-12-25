@@ -338,8 +338,10 @@ impl VietFlowEngine {
 
             let is_slang = crate::autoswitch::is_vietnamese_abbrev_or_slang(raw_lower.as_str());
             let prev_disp = self.lookback.prev_display();
+            let raw_is_known_en = crate::autoswitch::lookup_en_score(raw_lower.as_str()).is_some();
             let should_switch = !is_slang
                 && !self.ends_with_unapplied_vni_digit()
+                && (!self.temp_disabled || raw_is_known_en)
                 && crate::autoswitch::should_restore_to_english(
                     raw_word.as_str(),
                     display_word.as_str(),
@@ -1859,8 +1861,10 @@ impl VietFlowEngine {
 
             // 2. Check AutoSwitch restore to English
             let prev_disp = self.lookback.prev_display();
+            let raw_is_known_en = crate::autoswitch::lookup_en_score(raw_lower.as_str()).is_some();
             let should_switch = !is_slang
                 && !self.ends_with_unapplied_vni_digit()
+                && (!self.temp_disabled || raw_is_known_en)
                 && crate::autoswitch::should_restore_to_english(
                     raw_word.as_str(),
                     display_word.as_str(),
@@ -1870,9 +1874,7 @@ impl VietFlowEngine {
             let is_english_keyword = !is_slang && self.matches_english_keyword(raw_lower.as_str());
             let is_english_word = !is_slang
                 && !self.ends_with_unapplied_vni_digit()
-                && (is_english_keyword
-                    || should_switch
-                    || crate::autoswitch::lookup_en_score(raw_lower.as_str()).is_some());
+                && (is_english_keyword || should_switch || raw_is_known_en);
 
             if is_english_word {
                 // 3. Look-back Multi-Word Check (e.g. "thí makes" -> "this makes")

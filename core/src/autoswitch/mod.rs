@@ -187,7 +187,7 @@ pub fn to_telex_normalized_key_inline(word: &str) -> Option<KeyText> {
     let mut tone_char: Option<char> = None;
 
     for c in word.chars() {
-        let lower = c.to_ascii_lowercase();
+        let lower = c.to_lowercase().next().unwrap_or(c);
         match lower {
             'a' | 'b' | 'c' | 'e' | 'g' | 'h' | 'i' | 'k' | 'l' | 'm' |
             'n' | 'o' | 'p' | 'q' | 'r' | 's' | 't' | 'u' | 'v' | 'x' | 'y' => {
@@ -398,14 +398,25 @@ pub fn should_restore_to_english(
         return false;
     }
 
-    // Acronym guard (D23, D42): words with 2+ capitals (USA, EST, HDD, camelCase) stay as typed (restore to English)
+    // Acronym & camelCase guard (D23, D42):
+    // - camelCase / PascalCase identifiers (lowercase -> uppercase transition like "getUserId")
+    //   stay as typed (restore to English).
+    // - ALL-CAPS acronyms (USA, EST, NASA, HTML) restore to English, EXCEPT when the composed
+    //   word is a valid Vietnamese word in the VN dictionary and NOT a known English acronym
+    //   (e.g. "MINHF" -> "MÌNH", "CHAOF" -> "CHÀO", "BANJ" -> "BẠN", "LAF" -> "LÀ").
     let capital_count = raw_word.chars().filter(|c| c.is_ascii_uppercase()).count();
     if capital_count >= 2 {
         let all_caps = capital_count == raw_word.len();
         if !all_caps {
-            return true; // camelCase / PascalCase like getUserId stays as typed
+            let has_camel_transition = raw_word
+                .as_bytes()
+                .windows(2)
+                .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase());
+            if has_camel_transition {
+                return true; // camelCase / PascalCase like getUserId stays as typed
+            }
         }
-        // If all caps, check if it has explicit Telex markings (e.g. TOOI, VIEETJ, THUOWNGF)
+        // Check explicit Telex double-key/w markings (e.g. TOOI, VIEETJ, THUOWNGF, DDANG)
         let is_telex_marked = raw_word.len() >= 4 && {
             let b = raw_lower.as_bytes();
             b.windows(2).any(|w| {
@@ -415,7 +426,28 @@ pub fn should_restore_to_english(
             })
         };
         if !is_telex_marked {
-            return true; // Acronym like USA, EST, NASA, HTML restores to English
+            let vn_key = to_telex_normalized_key_inline(composed_vn_word);
+            let vn_score = vn_key.as_deref().and_then(lookup_vn_score);
+            let en_score = lookup_en_score(raw_lower.as_str());
+            if composed_vn_word != raw_word && vn_phonologically_valid {
+                if let Some(vn) = vn_score {
+                    if en_score.is_none() {
+                        // Valid ALL-CAPS Vietnamese not in EN dict (e.g. MINHF -> MÌNH,
+                        // CHAOF -> CHÀO, LAF -> LÀ). For 2-3 letter words, require common
+                        // VN score so rare acronyms like USA (ÚA) still restore.
+                        return raw_word.len() <= 3 && vn < AS_VN_FLOOR;
+                    }
+                    if all_caps && raw_word.len() == 2 && vn < AS_VN_FLOOR {
+                        return true; // 2-letter ALL-CAPS acronym like "OS"
+                    }
+                    // Present in both VN and EN (e.g. COS -> CÓ, NOS -> NÓ, CẢM OWN -> CẢM ƠN,
+                    // GIÁ CAR -> GIÁ CẢ): fall through to standard unigram + bigram scoring.
+                } else if all_caps {
+                    return true; // Acronym like NASA, JSON, HTTP restores to English
+                }
+            } else if all_caps {
+                return true; // Acronym like HTML, API, CPU restores to English
+            }
         }
     }
 

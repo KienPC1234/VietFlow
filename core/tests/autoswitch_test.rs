@@ -153,8 +153,17 @@ fn test_autoswitch_doubled_key_recovery() {
     assert_eq!(out_box, "box ");
 
     // Mid-word tone undo followed by more letters ("hosst" -> "host", "tesst" -> "test",
-    // "disst" -> "dist") must NOT trim the final 't' into "hoss"/"tess"/"diss".
-    for (input, expected) in [("hosst ", "host "), ("tesst ", "test "), ("disst ", "dist ")] {
+    // "disst" -> "dist", and ALL-CAPS "ECSSD" -> "ECSD", "HOSST" -> "HOST") must keep the
+    // clean undone text instead of reverting to raw keystrokes or trimming the final letter.
+    for (input, expected) in [
+        ("hosst ", "host "),
+        ("tesst ", "test "),
+        ("disst ", "dist "),
+        ("ECSSD ", "ECSD "),
+        ("HOSST ", "HOST "),
+        ("TESST ", "TEST "),
+        ("passenger ", "passenger "),
+    ] {
         engine.reset();
         assert_eq!(
             process_string(&mut engine, input),
@@ -275,12 +284,46 @@ fn test_programming_identifiers_and_acronyms() {
         CharsetId::Unicode,
     );
 
-    // Identifiers with 2+ capitals: "HTML", "USA", "getUserId" stay untouched
+    // Identifiers with 2+ capitals: "HTML", "USA", "OS", "getUserId" stay untouched
     assert_eq!(process_string(&mut engine, "HTML "), "HTML ");
     engine.reset();
     assert_eq!(process_string(&mut engine, "USA "), "USA ");
     engine.reset();
+    assert_eq!(process_string(&mut engine, "OS "), "OS ");
+    engine.reset();
     assert_eq!(process_string(&mut engine, "getUserId "), "getUserId ");
+
+    // ALL-CAPS Vietnamese words & sentences (including words colliding with EN like COS/NOS/OWN/CAR)
+    // must stay Vietnamese and must NOT revert to raw keys or switch to English.
+    for (input, expected) in [
+        ("MINHF ", "MÌNH "),
+        ("CHAOF ", "CHÀO "),
+        ("BANJ ", "BẠN "),
+        ("LAF ", "LÀ "),
+        ("CUAR ", "CỦA "),
+        ("HOCJ ", "HỌC "),
+        ("TINHS ", "TÍNH "),
+        ("DDANG ", "ĐANG "),
+        ("VIEETJ ", "VIỆT "),
+        ("COS ", "CÓ "),
+        ("NOS ", "NÓ "),
+        ("CAMR OWN NHIEEUF ", "CẢM ƠN NHIỀU "),
+        ("KHOONG COS GIF DDAAU ", "KHÔNG CÓ GÌ ĐÂU "),
+        ("GIAS CAR ", "GIÁ CẢ "),
+        ("MINHF DDANG HOCJ TIEENGS VIEETJ ", "MÌNH ĐANG HỌC TIẾNG VIỆT "),
+    ] {
+        engine.reset();
+        assert_eq!(
+            process_string(&mut engine, input),
+            expected,
+            "ALL-CAPS Vietnamese word was corrupted: {input}"
+        );
+        assert_eq!(
+            engine.take_auto_switch_request(),
+            None,
+            "ALL-CAPS Vietnamese word must not auto-switch to English: {input}"
+        );
+    }
 }
 
 #[test]

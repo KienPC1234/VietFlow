@@ -4,6 +4,15 @@ Mọi thay đổi đáng chú ý của VietFlow được ghi ở đây.
 Định dạng dựa trên [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/),
 phiên bản theo [Semantic Versioning](https://semver.org/lang/vi/).
 
+## [0.1.10] - 2026-12-25
+
+### Fixed
+
+- **Sửa lỗi viết hoa toàn bộ tiếng Việt bị tự chuyển sang tiếng Anh (`MÌNH` -> `MINHF`, `CHÀO` -> `CHAOF`, `CÓ` -> `COS`, `CẢM ƠN` -> `CẢM OWN`)**:
+  - Hỗ trợ hạ chữ thường Unicode đầy đủ trong `to_telex_normalized_key_inline` thay vì chỉ hạ ASCII để nhận diện đúng các chữ tiếng Việt in hoa có dấu (`Ì`, `À`, `Á`, `Đ`, `Ơ`, `Ư`...).
+  - Tinh chỉnh bộ lọc từ viết tắt (ALL-CAPS / camelCase): giữ nguyên từ tiếng Việt viết hoa hợp lệ có trong từ điển (và cho các từ trùng từ điển Anh như `COS`/`NOS`/`OWN`/`CAR` đi qua chấm điểm unigram + bigram chuẩn), đồng thời vẫn bảo vệ từ viết tắt thực thụ (`USA`, `EST`, `HTML`, `OS`, `getUserId`).
+- **Sửa lỗi khôi phục thừa phím hủy dấu khi gõ mã/từ viết hoa (`ECSD` -> `ECSSD`, `HOST` -> `HOSST`, `TEST` -> `TESST`)**: Khi người dùng đã chủ động hủy dấu (`temp_disabled == true`), không ghi đè ngược chuỗi đã sạch bằng `raw_word` chứa phím lặp trừ khi `raw_word` là từ tiếng Anh hợp lệ có trong từ điển (như `passenger`).
+
 ## [0.1.9] - 2026-12-08
 
 ### Added
